@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "agents": {
+    "cursor": {"enabled": true},
+    "codex": {"enabled": true}
+  },
+  "routing": {
+    "default": ["cursor", "codex"],
+    "policies": {
+      "implement": ["cursor", "codex"],
+      "bugfix": ["cursor", "codex"],
+      "refactor": ["cursor", "codex"],
+      "architecture": ["codex", "cursor"],
+      "review": ["codex", "cursor"],
+      "investigation": ["codex", "cursor"]
+    }
+  },
+  "quota": {
+    "enabled": false,
+    "command": "quota-cli",
+    "ttlSeconds": 300,
+    "unknownPolicy": "allow"
+  }
+}

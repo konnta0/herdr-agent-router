@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+
+# Local progress, investigation evidence, and evaluation records.
+/docs/delivery-tracker.md
+/docs/verification.md
+/docs/quota-investigation.md
+/docs/review-notes.md
+/docs/local/

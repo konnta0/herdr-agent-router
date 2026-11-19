@@ -1,0 +1,125 @@
+# Herdr Local Agent Router
+
+タスク種別に応じて Cursor CLI / Codex CLI を選び、Herdr の通常ペインに対話モードで起動する独立プラグインです。実行と承認、追加入力、セッション管理は Herdr と各 CLI に任せます。
+
+外部の分類 API、worktree 作成、自動引き継ぎは使用しません。Phase 2 として、任意導入の利用枠（quota）連携で枯渇エージェントの自動除外に対応しています。既定は無効で、未導入なら従来どおりタスク種別の優先順位だけで選びます。
+
+## 必要環境
+
+- macOS / Linux、Herdr 0.7.5 以降
+- Python 3.9 以降（標準ライブラリのみ）
+- 認証済みの Cursor CLI または Codex CLI。Herdr 0.7.5 の起動名である `cursor-agent` / `codex` が必要です（Cursor の `agent` 別名だけでは不足）。
+- CLI がプラグインと Herdr サーバー双方の PATH から見えること
+- （任意）利用枠連携を使う場合は quota-cli。導入方法は「利用枠（quota）連携」を参照
+
+## Herdr から使う
+
+リポジトリを取得したディレクトリで登録します。
+
+```sh
+herdr plugin link .
+herdr plugin action invoke local.agent-router.run
+```
+
+Herdr 内の入力用 overlay でタスク種別、エージェント（auto / cursor / codex）、タスク本文を入力します。本文は現在一行入力です。本文を各 CLI の初期プロンプト引数として渡し、右側の通常ペインに起動します。入力用 overlay は終了し、以降は CLI と直接対話できます。Ctrl+C で入力を取り消せます。
+
+初期プロンプトを `agent prompt` で後から入力する設計案は変更しています。Herdr 0.7.5 は Cursor の Workspace Trust 画面も入力可能と判定したためです。起動引数なら、CLI 自身が信頼確認・認証を処理してから本文を扱えます。ルーターは承認キーを送信しません。
+
+キーバインドを使う場合は Herdr の `config.toml` に次を追加します（既存キーとの重複は調整してください）。
+
+```toml
+[[keys.command]]
+key = "prefix+alt+a"
+type = "plugin_action"
+command = "local.agent-router.run"
+description = "Route a task"
+```
+
+```sh
+herdr server reload-config
+```
+
+プラグインアクションは登録時のディレクトリで実行されます。ルーターは呼び出し元ペインの ID と foreground CWD（なければ pane CWD）を取得して保持し、新規ペインへ明示的に渡します。フォーカスの変化や `terminal.new_cwd` 設定に依存しません。
+
+## コマンドで使う
+
+```sh
+sh scripts/route.sh run implement "認証APIを実装"
+sh scripts/route.sh run review "この変更をレビュー"
+sh scripts/route.sh run --agent codex "DB設計を調査"
+sh scripts/route.sh run --task investigation "不具合の原因を調査"
+sh scripts/route.sh run --dry-run review "選択結果だけ確認"
+sh scripts/route.sh quota            # 利用枠状態を表示
+sh scripts/route.sh quota --refresh  # キャッシュを無視して再取得
+```
+
+Herdr 外から実行するときは `--source-pane w1:p1` を指定できます。未指定なら Herdr が返す現在ペインを一度取得します。`--cwd /absolute/path` で作業ディレクトリを指定できます。`--dry-run` は Herdr に接続せず、CLI の存在とポリシー（有効なら利用枠状態も）のみ確認します。本文が `-` で始まる場合は `--` を前置してください。
+
+`--task` を明示した場合、本文先頭の単語がタスク種別名でもタスクとして再解釈しません。`--task` なしで先頭がタスク種別名なら、それを種別として解釈します。
+
+## 選択と設定
+
+| 種別 | 第一候補 | 第二候補 |
+| --- | --- | --- |
+| implement / bugfix / refactor / general | Cursor | Codex |
+| architecture / review / investigation | Codex | Cursor |
+
+明示指定した場合はそのエージェントだけを対象とし、無効・未インストール・枯渇なら理由を示して終了します。別エージェントへの無断変更はしません。自動選択では無効・実行ファイルなし・利用枠枯渇の候補を理由付きでスキップし、次候補へ進みます。本文を外部に送信して分類する処理はありません。
+
+設定の優先順は `--config PATH` → `HERDR_PLUGIN_CONFIG_DIR/config.json` → 同梱の [config.json](config.json) です。追加依存なしで読み込めるよう、設計案の YAML は JSON に変更しています。未対応の設定項目はエラーにします。
+
+```sh
+herdr plugin config-dir local.agent-router
+# 表示されたディレクトリへ config.json をコピーして編集
+```
+
+## 利用枠（quota）連携
+
+利用枠の取得は外部 CLI に切り出した Provider 境界で、既定は無効です。対応する外部コマンドは Pink Pixel の [quota](https://github.com/pinkpixel-dev/quota) プロジェクトの `quota-cli`（Rust 製）です。各 CLI が保存済みの資格情報を読み取り専用で利用し、ルーターが認証情報を収集・保存することはありません。
+
+```sh
+cargo install quota-cli   # prebuilt は Linux/Windows、macOS は cargo ビルド
+```
+
+config.json の `quota` セクション（全項目必須）:
+
+```json
+"quota": {
+  "enabled": true,
+  "command": "quota-cli",
+  "ttlSeconds": 300,
+  "unknownPolicy": "allow"
+}
+```
+
+| 項目 | 意味 |
+| --- | --- |
+| `enabled` | 利用枠連携の有効化。false なら判定せず従来の選択のみ |
+| `command` | 利用枠取得コマンド（argv で `usage --json` を実行、25 秒・出力量の上限あり） |
+| `ttlSeconds` | キャッシュ有効秒数。0% 窓の reset 経過時は TTL 内でも再取得 |
+| `unknownPolicy` | `allow`（既定）: 状態不明でも候補を残す。`deny`: 不明なら候補から除外 |
+
+状態は `available` / `exhausted` / `unknown` の 3 値です。報告された利用枠のいずれかの窓で残量が 0% なら枯渇として候補から除外します。なお 0% は quota-cli が整数に丸めた値で、0.5% 未満の残量を含み得るため、サービスの厳密な拒否状態とは限りません（境界の見逃しを避ける安全側の判定です）。コマンド不在・未認証・タイムアウト・不正出力・provider 未報告はすべて `unknown` で、推測で枯渇としません。サービス間で残量率の比較は行いません。
+
+キャッシュは `HERDR_PLUGIN_STATE_DIR` / `HERDR_PLUGIN_CONFIG_DIR`（未設定時は `~/.cache/herdr-agent-router`）の `quota-cache.json` に原子的に書き込まれ、取得元コマンド・取得時刻・正規化された利用枠情報を保存します（資格情報は保存しません）。破損・不一致・未来日時のキャッシュは自動で再取得に切り替わり、取得失敗時は unknown です。`route.sh quota --refresh` で手動更新できます。
+
+注意: macOS の `cursor-agent` は認証を Keychain に保存し、quota-cli が読む `~/.config/cursor/auth.json` を作りません。この環境では Cursor の利用枠は `unknown` となり、`unknownPolicy` の設定で扱いが決まります。Codex は `~/.codex/auth.json` から取得できます。
+
+起動失敗時は作成済みペインを残し、ID を通知します。タイムアウトでも起動済みの可能性があるため、自動再試行や次候補の起動は行いません。例外として、新規シェル初期化中の `agent_pane_busy` は Herdr が起動前に返すエラーのため、同じ候補・同じペインで最大10秒待ちます。CLI の信頼確認・ログイン画面が出た場合はそのペインで対応してください。フォーカス移動のみ失敗した場合は起動成功としてペイン ID を返します。
+
+## 検証
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+ポリシー、明示指定、候補除外、設定検証、作業ディレクトリ継承、プロンプト保持、起動失敗時の重複実行防止、利用枠の枯渇/不明/キャッシュ/タイムアウト経路を fixture で検証します。外部サービスや実契約には依存しません。
+
+## 既知の制約
+
+- タスク本文をCLI引数に渡すため、起動コマンドやプロセス情報に本文が含まれる。
+- 入力画面は一行本文。CLI引数での複数行入力は保持する。
+- quota-cli が未取得の provider（未認証等）は unknown であり、枯渇との区別は状態表示で確認できます。
+- Linux 実機検証は未実施です。
+
+参照: [Herdr プラグイン仕様](https://herdr.dev/tui/docs/plugins/)、[CLI リファレンス](https://herdr.dev/tui/docs/cli/)。実装では手元の Herdr 0.7.5 の help と bundled API schema を優先しています。

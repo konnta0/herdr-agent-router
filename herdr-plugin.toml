@@ -1,0 +1,18 @@
+id = "local.agent-router"
+name = "Local Agent Router"
+version = "0.1.0"
+min_herdr_version = "0.7.5"
+description = "Route tasks to interactive Cursor or Codex using local rules"
+platforms = ["macos", "linux"]
+
+[[actions]]
+id = "run"
+title = "Route a task to Cursor / Codex"
+contexts = ["workspace", "pane"]
+command = ["python3", "scripts/router.py", "open"]
+
+[[panes]]
+id = "input"
+title = "Local Agent Router"
+placement = "overlay"
+command = ["python3", "scripts/router.py", "interactive"]
