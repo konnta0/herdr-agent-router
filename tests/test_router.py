@@ -116,6 +116,45 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(calls[2], ("agent", "focus", "w1:p2"))
         self.assertEqual(result["pane_id"], "w1:p2")
 
+    def test_interrupt_during_start_reports_created_pane_without_retry(self):
+        # H-R1: the split pane may already run the task; report it, re-raise,
+        # and never retry, switch agents, or close the pane.
+        with patch.object(router, "herdr", side_effect=[{"pane": {"pane_id": "wT:p2"}}, KeyboardInterrupt]) as host, \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(KeyboardInterrupt):
+                router.launch("codex", "task", {"pane_id": "wT:p1"}, "/tmp")
+        self.assertEqual(host.call_count, 2)
+        self.assertIn("wT:p2", err.getvalue())
+        self.assertIn("No task retry", err.getvalue())
+
+    def test_interrupt_during_split_reports_source_and_cwd(self):
+        with patch.object(router, "herdr", side_effect=KeyboardInterrupt) as host, \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            with self.assertRaises(KeyboardInterrupt):
+                router.launch("codex", "task", {"pane_id": "wT:p1"}, "/tmp")
+        self.assertEqual(host.call_count, 1)
+        self.assertIn("wT:p1", err.getvalue())
+        self.assertIn("/tmp", err.getvalue())
+
+    def test_interrupt_exits_130_after_reporting_pane(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("cursor-agent", "codex"):
+                stub = Path(directory) / name
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
+            argv = ["router.py", "run", "--config", str(ROOT / "config.json"),
+                    "--source-pane", "wT:p1", "--cwd", directory, "--agent", "codex", "task"]
+            responses = [{"pane": {"pane_id": "wT:p1", "cwd": directory}},
+                         {"pane": {"pane_id": "wT:p2"}}, KeyboardInterrupt]
+            with patch.object(router, "herdr", side_effect=responses) as host, \
+                    patch.object(router.shutil, "which", return_value="/bin/agent"), \
+                    patch.object(sys, "argv", argv), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(router.main(), 130)
+        self.assertEqual(host.call_count, 3)
+        self.assertIn("wT:p2", err.getvalue())
+        self.assertIn("Cancelled", err.getvalue())
+
     def test_control_char_prompt_fails_before_any_pane(self):
         # Herdr 0.7.5 start_agent rejects control chars in args; we must fail
         # before pane creation rather than let the host reject or split.

@@ -227,11 +227,25 @@ def source_directory(pane, explicit=None):
 def launch(agent, prompt, source, cwd):
     validate_prompt(prompt)
     name = "router-" + uuid.uuid4().hex[:12]
-    result = herdr("pane", "split", source["pane_id"], "--direction", "right",
-                   "--cwd", cwd, "--no-focus")
+    try:
+        result = herdr("pane", "split", source["pane_id"], "--direction", "right",
+                       "--cwd", cwd, "--no-focus")
+    except KeyboardInterrupt:
+        print("Interrupted while splitting pane {} (cwd {}); a new pane may exist beside it. "
+              "No task retry was performed.".format(source["pane_id"], cwd), file=sys.stderr)
+        raise
     pane_id = result.get("pane", {}).get("pane_id")
     if not pane_id:
         raise RouterError("Herdr split returned no pane ID; inspect Herdr before retrying")
+    try:
+        return _start_in_pane(agent, prompt, name, pane_id, cwd)
+    except KeyboardInterrupt:
+        print("Interrupted while starting {} in pane {}; the task may already be running there. "
+              "No task retry was performed.".format(agent, pane_id), file=sys.stderr)
+        raise
+
+
+def _start_in_pane(agent, prompt, name, pane_id, cwd):
     try:
         deadline = time.monotonic() + 10
         while True:
