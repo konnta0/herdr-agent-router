@@ -50,6 +50,7 @@ def validate_config(config):
         if not isinstance(order, list) or not order or any(not isinstance(a, str) or a not in AGENTS for a in order) or len(set(order)) != len(order):
             raise ValueError("each policy must be a nonempty list of unique cursor/codex names")
     quota_section = config.get("quota")
+    required = {"enabled", "command", "ttlSeconds", "unknownPolicy"}
     if quota_section is None:
         config["quota"] = {
             "enabled": False,
@@ -58,8 +59,11 @@ def validate_config(config):
             "unknownPolicy": quota.DEFAULT_UNKNOWN_POLICY,
         }
     else:
-        if not isinstance(quota_section, dict) or set(quota_section) != {"enabled", "command", "ttlSeconds", "unknownPolicy"}:
-            raise ValueError("quota must contain enabled, command, ttlSeconds and unknownPolicy")
+        if (not isinstance(quota_section, dict) or not required <= set(quota_section)
+                or set(quota_section) - required - {"cursorKeychain"}):
+            raise ValueError("quota must contain enabled, command, ttlSeconds and unknownPolicy, with optional cursorKeychain")
+        if type(quota_section.get("cursorKeychain", False)) is not bool:
+            raise ValueError("quota.cursorKeychain must be a boolean")
         if type(quota_section["enabled"]) is not bool:
             raise ValueError("quota.enabled must be a boolean")
         if not isinstance(quota_section["command"], str) or not quota_section["command"].strip():
@@ -270,13 +274,14 @@ def _quota_line(agent, state):
     text = "  {:7} {:9} {}".format(agent, state["status"], state.get("summary") or "")
     if state["status"] == quota.STATUS_UNKNOWN and state.get("reason"):
         text += " ({})".format(state["reason"])
-    return text + fetched
+    return text + fetched + "  [{}]".format(state.get("source"))
 
 
 def render_quota_status(config, reports):
-    lines = ["Quota: {}, unknownPolicy={}, ttl={}s".format(
+    lines = ["Quota: {}, unknownPolicy={}, ttl={}s, cursorKeychain={}".format(
         "enabled" if config["quota"]["enabled"] else "disabled",
-        config["quota"]["unknownPolicy"], config["quota"]["ttlSeconds"])]
+        config["quota"]["unknownPolicy"], config["quota"]["ttlSeconds"],
+        config["quota"].get("cursorKeychain", False))]
     if reports is None:
         lines.append("  disabled — enable via settings or config.json")
     else:
@@ -332,6 +337,8 @@ def settings_menu(args):
         q = config["quota"]
         print("Quota:  [3] enabled={}  [4] unknownPolicy={}  [5] command={}  [6] ttlSeconds={}".format(
             q["enabled"], q["unknownPolicy"], q["command"], q["ttlSeconds"]))
+        print("        [9] cursorKeychain={} (macOS: read Cursor CLI sign-in from Keychain)".format(
+            q.get("cursorKeychain", False)))
         print("Routing default order: [7] " + " > ".join(order))
         print("Per-task policies: [8] review/change")
         try:
@@ -379,6 +386,8 @@ def _apply_setting(config, command):
         config["routing"]["default"] = list(reversed(order))
     elif command == "8":
         _policy_menu(config)
+    elif command == "9":
+        config["quota"]["cursorKeychain"] = not config["quota"].get("cursorKeychain", False)
     else:
         raise RouterError("Unknown setting: " + command)
 

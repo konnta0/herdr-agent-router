@@ -85,20 +85,21 @@ herdr plugin config-dir local.agent-router
 
 ## 利用枠（quota）連携
 
-利用枠の取得は外部 CLI に切り出した Provider 境界で、既定は無効です。対応する外部コマンドは Pink Pixel の [quota](https://github.com/pinkpixel-dev/quota) プロジェクトの `quota-cli`（Rust 製）です。各 CLI が保存済みの資格情報を読み取り専用で利用し、ルーターが認証情報を収集・保存することはありません。
+利用枠の取得は Provider 境界に分けてあり、既定は無効です。標準の取得元は外部コマンドで、Pink Pixel の [quota](https://github.com/pinkpixel-dev/quota) プロジェクトの `quota-cli`（Rust 製）に対応します。quota-cli は各 CLI が保存済みの資格情報を読み取り専用で利用し、ルーター自身は認証情報に触れません。加えて任意の内蔵 provider として、macOS の Keychain から Cursor CLI の既存認証を読む経路があります（`cursorKeychain`、既定は無効）。この経路ではルーターの子プロセスが既存の認証を読み取り、メモリ内でだけ使います。認証情報の収集・表示・保存・更新はしません。
 
 ```sh
 cargo install quota-cli   # prebuilt は Linux/Windows、macOS は cargo ビルド
 ```
 
-config.json の `quota` セクション（全項目必須）:
+config.json の `quota` セクション（`cursorKeychain` 以外は必須）:
 
 ```json
 "quota": {
   "enabled": true,
   "command": "quota-cli",
   "ttlSeconds": 300,
-  "unknownPolicy": "allow"
+  "unknownPolicy": "allow",
+  "cursorKeychain": false
 }
 ```
 
@@ -108,12 +109,25 @@ config.json の `quota` セクション（全項目必須）:
 | `command` | 利用枠取得コマンド（argv で `usage --json` を実行、25 秒・出力量の上限あり） |
 | `ttlSeconds` | キャッシュ有効秒数。0% 窓の reset 経過時は TTL 内でも再取得 |
 | `unknownPolicy` | `allow`（既定）: 状態不明でも候補を残す。`deny`: 不明なら候補から除外 |
+| `cursorKeychain` | 任意、既定 false。true なら Cursor の利用枠を macOS Keychain の既存認証から取得（後述）。省略した既存設定はそのまま有効 |
 
 状態は `available` / `exhausted` / `unknown` の 3 値です。報告された利用枠のいずれかの窓で残量が 0% なら枯渇として候補から除外します。なお 0% は quota-cli が整数に丸めた値で、0.5% 未満の残量を含み得るため、サービスの厳密な拒否状態とは限りません（境界の見逃しを避ける安全側の判定です）。コマンド不在・未認証・タイムアウト・不正出力・provider 未報告はすべて `unknown` で、推測で枯渇としません。サービス間で残量率の比較は行いません。
 
-キャッシュは `HERDR_PLUGIN_STATE_DIR` / `HERDR_PLUGIN_CONFIG_DIR`（未設定時は `~/.cache/herdr-agent-router`）の `quota-cache.json` に原子的に書き込まれ、取得元コマンド・取得時刻・正規化された利用枠情報を保存します（資格情報は保存しません）。破損・不一致・未来日時のキャッシュは自動で再取得に切り替わり、取得失敗時は unknown です。`route.sh quota --refresh` で手動更新できます。
+キャッシュは `HERDR_PLUGIN_STATE_DIR` / `HERDR_PLUGIN_CONFIG_DIR`（未設定時は `~/.cache/herdr-agent-router`）の `quota-cache.json` に原子的に書き込まれ、取得元（コマンドと追加 provider）・取得時刻・正規化された利用枠情報・provider ごとの失敗理由を保存します（資格情報は保存しません）。取得元の設定が変わったキャッシュ、破損・未来日時のキャッシュは自動で再取得に切り替わり、取得失敗時は unknown です。メニューの `q` → `r`、または `route.sh quota --refresh` で手動更新できます。
 
-注意: macOS の `cursor-agent` は認証を Keychain に保存し、quota-cli が読む `~/.config/cursor/auth.json` を作りません。この環境では Cursor の利用枠は `unknown` となり、`unknownPolicy` の設定で扱いが決まります。Codex は `~/.codex/auth.json` から取得できます。
+### Cursor（macOS Keychain）
+
+macOS の `cursor-agent` は認証を Keychain に保存し、quota-cli が読む `~/.config/cursor/auth.json` を作りません。そのため quota-cli だけでは Cursor は `unknown` です。`cursorKeychain: true`（メニューの `s` → `9`）にすると、ルーターが次の手順で Cursor の利用枠を取得します。Codex は従来どおり quota-cli（`~/.codex/auth.json`）から取得します。
+
+- 取得全体を専用の子プロセス（`scripts/quota.py cursor-worker`）で実行します。ルーター本体は開始から 25 秒で子プロセスを強制終了し、Cursor を unknown にします。子プロセスが返すのは正規化済みの利用枠か分類済みのエラーだけで、トークンは子プロセスの外（argv・出力・ルーター本体）に出ません。
+- 子プロセスは `/usr/bin/security find-generic-password -s cursor-access-token -a cursor-user -w` で、Cursor CLI が保存したこの 1 項目だけを読みます。Keychain 全体の列挙はしません。この読み取りは 10 秒・16KB が上限です。
+- トークンはメモリ内で 1 回の要求にだけ使い、表示・ログ・キャッシュ・ファイルへの保存はしません。更新（refresh/rotate）もしません。期限切れなら要求せず unknown にします。
+- 要求先は quota-cli と同じ `https://cursor.com/api/usage-summary` に固定です。HTTPS 以外・別 host・別ポートは拒否し、リダイレクトは追いません（認証 Cookie が別 host へ送られないようにするため）。HTTP の 10 秒は接続や各読み取りなどソケット操作ごとの上限で、要求全体の上限ではありません。名前解決の遅延や少しずつ届く本文も含めた全体の上限は、上記の 25 秒です。応答本文は 1MB が上限です。
+- 正規化は quota-cli と同じで、`individualUsage.plan.totalPercentUsed` を残量 % に変換した単一の `Plan` 窓、reset は `billingCycleEnd` です。
+- Keychain 項目なし・ロック・拒否、HTTP 401/403（再サインインが必要）、その他の HTTP 失敗、不正応答はすべて `unknown` です。診断には HTTP ステータスと分類だけを出し、応答本文やヘッダーは出しません。
+- 有効時、Cursor の判定は Keychain 経路だけで行い、quota-cli の Cursor 結果は使いません。
+
+注意: Cursor の `Plan` 窓は請求サイクル内のプラン内枠です。実測では、プラン内枠を使い切って `totalPercentUsed` が 100 になった後も、別枠のボーナス利用分が計上されていました。このため `exhausted` は「プラン内枠を使い切った」ことを示し、Cursor が要求を拒否する状態とは限りません。プラン内枠を使い切った Cursor を候補に残したい場合は `cursorKeychain` を無効にしてください。
 
 起動失敗時は作成済みペインを残し、ID を通知します。タイムアウトでも起動済みの可能性があるため、自動再試行や次候補の起動は行いません。例外として、新規シェル初期化中の `agent_pane_busy` は Herdr が起動前に返すエラーのため、同じ候補・同じペインで最大10秒待ちます。CLI の信頼確認・ログイン画面が出た場合はそのペインで対応してください。フォーカス移動のみ失敗した場合は起動成功としてペイン ID を返します。
 

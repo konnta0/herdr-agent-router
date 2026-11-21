@@ -1,4 +1,8 @@
+import base64
+import http.client
+import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -6,9 +10,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
+import urllib.error
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -488,6 +494,345 @@ class QuotaFetchTests(unittest.TestCase):
                     quota.fetch_usage("leaky-quota")
             self.assertNotIn("SYNTHETIC_SECRET", str(caught.exception))
             self.assertIn("exited 1", str(caught.exception))
+
+
+SECRET_SIGNATURE = "SYNTHETICSECRETSIGNATURE"
+
+
+def synthetic_jwt(sub="auth0|user_01SYNTH", exp=4102000000):
+    def part(data):
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    return "{}.{}.{}".format(part({"alg": "HS256"}), part({"sub": sub, "exp": exp}), SECRET_SIGNATURE)
+
+
+class FakeResponse(io.BytesIO):
+    def __init__(self, body, url=quota.CURSOR_USAGE_URL):
+        super().__init__(body)
+        self._url = url
+
+    def geturl(self):
+        return self._url
+
+
+class FakeOpener:
+    def __init__(self, outcome):
+        self.outcome = outcome
+        self.requests = []
+
+    def open(self, request, timeout):
+        self.requests.append(request)
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+class CursorKeychainTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.argv_log = Path(self.tempdir.name) / "argv"
+        platform = patch.object(quota.sys, "platform", "darwin")
+        platform.start()
+        self.addCleanup(platform.stop)
+
+    def _keychain(self, token=None, exit_code=0):
+        script = Path(self.tempdir.name) / "security"
+        script.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{}'\n"
+                          "echo 'stderr SYNTHETICSECRETSIGNATURE' >&2\nexit {}\n".format(
+                              self.argv_log, token if token is not None else synthetic_jwt(), exit_code))
+        script.chmod(0o755)
+        return patch.object(quota, "KEYCHAIN_COMMAND", str(script))
+
+    def _opener(self, outcome):
+        opener = FakeOpener(outcome)
+        return opener, patch.object(quota, "_opener", return_value=opener)
+
+    def test_reads_only_known_item_and_sends_cookie_only_to_cursor(self):
+        body = json.dumps({"individualUsage": {"plan": {"totalPercentUsed": 42.4}},
+                           "billingCycleEnd": "2026-12-01T00:00:00.000Z"}).encode()
+        opener, opened = self._opener(FakeResponse(body))
+        with self._keychain(), opened:
+            record = quota._fetch_cursor_in_process()
+        self.assertEqual(self.argv_log.read_text().split(),
+                         ["find-generic-password", "-s", "cursor-access-token", "-a", "cursor-user", "-w"])
+        request = opener.requests[0]
+        self.assertEqual(request.full_url, "https://cursor.com/api/usage-summary")
+        self.assertEqual(request.get_header("Cookie"),
+                         "WorkosCursorSessionToken=user_01SYNTH%3A%3A" + synthetic_jwt())
+        self.assertEqual(record["windows"], [{"label": "Plan", "remainingPercent": 58,
+                                              "resetAt": 1796083200}])
+        self.assertNotIn(SECRET_SIGNATURE, json.dumps(record))
+
+    def test_normalization_matches_quota_cli_mapping(self):
+        cases = [
+            ({"individualUsage": {"plan": {"totalPercentUsed": "99.6"}}}, 0),
+            ({"individualUsage": {"plan": {"totalPercentUsed": 100}}}, 0),
+            ({"individualUsage": {"plan": {"totalPercentUsed": 0.5}}}, 99),
+            ({"planUsage": {"total_percent_used": 12}}, 88),
+            ({"individualUsage": {"plan": {}}}, None),
+            ({"individualUsage": {"plan": {"totalPercentUsed": "NaN"}}}, None),
+            ({}, None),
+        ]
+        for raw, remaining in cases:
+            self.assertEqual(quota.normalize_cursor_usage(raw)["windows"][0]["remainingPercent"],
+                             remaining, raw)
+        exhausted = quota.normalize_cursor_usage({"individualUsage": {"plan": {"totalPercentUsed": 100}}})
+        self.assertEqual(quota._classify(exhausted)[0], quota.STATUS_EXHAUSTED)
+        self.assertEqual(quota._parse_rfc3339("2026-12-01T09:00:00+09:00"), 1796083200)
+        for bad in ("2026-13-01T00:00:00Z", "tomorrow", "9999-01-01T00:00:00Z", 5):
+            self.assertIsNone(quota.normalize_cursor_usage({"billingCycleEnd": bad})["windows"][0]["resetAt"])
+        with self.assertRaises(quota.QuotaError):
+            quota.normalize_cursor_usage(["not", "an", "object"])
+
+    def test_http_failures_are_status_only(self):
+        secret_body = io.BytesIO(b"echo " + SECRET_SIGNATURE.encode())
+        outcomes = [
+            (urllib.error.HTTPError(quota.CURSOR_USAGE_URL, 401, "no", {}, secret_body), "HTTP 401"),
+            (urllib.error.HTTPError(quota.CURSOR_USAGE_URL, 500, "no", {}, io.BytesIO(b"x")), "HTTP 500"),
+            (urllib.error.URLError(OSError("dns " + SECRET_SIGNATURE)), "OSError"),
+            (FakeResponse(b"<html>" + SECRET_SIGNATURE.encode()), "not JSON"),
+            (FakeResponse(b"[" + b"1," * (quota.MAX_HTTP_BYTES // 2) + b"1]"), "byte limit"),
+            (FakeResponse(b"{}", url="https://elsewhere.example/x"), "unexpected host"),
+        ]
+        for outcome, expected in outcomes:
+            _, opened = self._opener(outcome)
+            with self._keychain(), opened:
+                with self.assertRaises(quota.QuotaError) as caught:
+                    quota._fetch_cursor_in_process()
+            self.assertIn(expected, str(caught.exception))
+            self.assertNotIn(SECRET_SIGNATURE, str(caught.exception))
+
+    def test_redirect_never_forwards_credentials(self):
+        received = []
+
+        class Sink(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(dict(self.headers))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        sink = http.server.HTTPServer(("127.0.0.1", 0), Sink)
+        target = "http://127.0.0.1:{}/steal".format(sink.server_port)
+
+        class Redirect(Sink):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.end_headers()
+
+        origin = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in (sink, origin)]
+        for thread in threads:
+            thread.start()
+        try:
+            with self.assertRaisesRegex(quota.QuotaError, "redirected \\(HTTP 302\\)"):
+                quota._http_get_json("http://127.0.0.1:{}/api".format(origin.server_port),
+                                     {"Cookie": "WorkosCursorSessionToken=" + SECRET_SIGNATURE})
+        finally:
+            for server in (sink, origin):
+                server.shutdown()
+                server.server_close()
+        self.assertEqual(received, [])
+
+    def test_non_cursor_endpoints_are_refused_before_keychain(self):
+        with patch.object(quota, "_read_keychain_token", side_effect=AssertionError("must not read")), \
+                patch.object(quota, "_cursor_worker_argv", side_effect=AssertionError("must not spawn")):
+            for url in ("https://evil.example/api/usage-summary", "http://cursor.com/api/usage-summary",
+                        "https://cursor.com:8443/api/usage-summary", "https://cursor.com.evil.example/"):
+                with self.assertRaisesRegex(quota.QuotaError, "non-Cursor endpoint"):
+                    quota.fetch_cursor_keychain(url)
+
+    def test_keychain_and_token_failures_are_safe(self):
+        opener, opened = self._opener(AssertionError("no HTTP for bad credentials"))
+        cases = [
+            ({"exit_code": 44}, "not found"),
+            ({"exit_code": 51}, "exited 51"),
+            ({"token": "not-a-jwt-" + SECRET_SIGNATURE}, "not a JWT"),
+            ({"token": synthetic_jwt(sub="google|12345")}, "not a WorkOS"),
+            ({"token": synthetic_jwt(exp=1)}, "expired"),
+        ]
+        for kwargs, expected in cases:
+            with self._keychain(**kwargs), opened:
+                with self.assertRaises(quota.QuotaError) as caught:
+                    quota._fetch_cursor_in_process()
+            self.assertIn(expected, str(caught.exception))
+            self.assertNotIn(SECRET_SIGNATURE, str(caught.exception))
+        self.assertEqual(opener.requests, [])
+        with patch.object(quota.sys, "platform", "linux"):
+            with self.assertRaisesRegex(quota.QuotaError, "requires macOS"):
+                quota._fetch_cursor_in_process()
+
+    def test_reports_merge_sources_and_cache_never_holds_token(self):
+        cache = Path(self.tempdir.name) / "cache.json"
+        now = 1763500000
+        config = quota_config(cursorKeychain=True)
+        record = quota.normalize_cursor_usage({"individualUsage": {"plan": {"totalPercentUsed": 30}}})
+        with patch.object(quota, "fetch_usage", side_effect=quota.QuotaError("quota command not found: quota-cli")), \
+                patch.object(quota, "fetch_cursor_keychain", return_value=record) as keychain:
+            reports = quota.current_reports(config, cache_file=cache, now=now)
+            again = quota.current_reports(config, cache_file=cache, now=now + 10)
+        self.assertEqual(keychain.call_count, 1)
+        for result in (reports, again):
+            self.assertEqual(result["cursor"]["status"], quota.STATUS_AVAILABLE)
+            self.assertEqual(result["cursor"]["source"], quota.KEYCHAIN_SOURCE)
+            self.assertEqual(result["codex"]["status"], quota.STATUS_UNKNOWN)
+            self.assertIn("not found", result["codex"]["reason"])
+            self.assertEqual(result["codex"]["source"], "quota-cli")
+        stored = json.loads(cache.read_text())
+        self.assertEqual((stored["command"], stored["sources"]), ("quota-cli", ["cursor-keychain"]))
+        self.assertNotIn(SECRET_SIGNATURE, cache.read_text())
+        # Turning the provider off is a different source set: the cache misses.
+        with patch.object(quota, "fetch_usage", return_value={}) as fetch:
+            quota.current_reports(quota_config(), cache_file=cache, now=now + 20)
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_cache_identity_cannot_alias_across_commands(self):
+        # N-R1: command "quota-cli"+keychain must not share a cache with a
+        # command literally named "quota-cli+cursor-keychain" without keychain.
+        cache = Path(self.tempdir.name) / "alias.json"
+        record = quota.normalize_cursor_usage({"individualUsage": {"plan": {"totalPercentUsed": 100}}})
+        with patch.object(quota, "fetch_usage", return_value={}), \
+                patch.object(quota, "fetch_cursor_keychain", return_value=record):
+            quota.current_reports(quota_config(cursorKeychain=True), cache_file=cache, now=1763500000)
+        with patch.object(quota, "fetch_usage", return_value={}) as fetch:
+            reports = quota.current_reports(quota_config(command="quota-cli+cursor-keychain"),
+                                            cache_file=cache, now=1763500010)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(reports["cursor"]["status"], quota.STATUS_UNKNOWN)
+        # A pre-existing cache without the sources field still matches keychain-off.
+        quota.write_cache(cache, {"codex": usage_record(("5h", 50, None))}, "quota-cli", fetched_at=1763500000)
+        raw = json.loads(cache.read_text())
+        del raw["sources"]
+        cache.write_text(json.dumps(raw))
+        self.assertIsNotNone(quota.read_cache(cache, 1763500010, "quota-cli"))
+        self.assertIsNone(quota.read_cache(cache, 1763500010, "quota-cli", ["cursor-keychain"]))
+
+    def test_overflowing_numbers_become_unknown(self):
+        # N-R2: 10**1000 overflows float(); it must not raise.
+        for value in (10 ** 1000, "1e1000", -(10 ** 1000), float("inf")):
+            record = quota.normalize_cursor_usage({"individualUsage": {"plan": {"totalPercentUsed": value}}})
+            self.assertIsNone(record["windows"][0]["remainingPercent"], value)
+            self.assertEqual(quota._classify(record)[0], quota.STATUS_UNKNOWN)
+
+    def test_truncated_body_is_safe_quota_error(self):
+        # N-R3: IncompleteRead is not an OSError; the partial body must not leak.
+        class Truncated(FakeResponse):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b'{"secret":"' + SECRET_SIGNATURE.encode(), 100)
+
+        for outcome in (Truncated(b""), http.client.BadStatusLine(SECRET_SIGNATURE)):
+            _, opened = self._opener(outcome)
+            with self._keychain(), opened:
+                with self.assertRaises(quota.QuotaError) as caught:
+                    quota._fetch_cursor_in_process()
+            self.assertIn("request failed", str(caught.exception))
+            self.assertNotIn(SECRET_SIGNATURE, str(caught.exception))
+        _, opened = self._opener(Truncated(b""))
+        with self._keychain(), opened, patch.object(quota, "fetch_usage", return_value={}), \
+                patch.object(quota, "fetch_cursor_keychain", quota._fetch_cursor_in_process):
+            providers, errors = quota.fetch_providers(quota_config(cursorKeychain=True))
+        self.assertEqual(providers, {})
+        self.assertIn("IncompleteRead", errors["cursor"])
+
+    def _worker(self, body):
+        script = Path(self.tempdir.name) / "worker.py"
+        script.write_text("import sys, time\n" + body)
+        return patch.object(quota, "_cursor_worker_argv", return_value=[sys.executable, str(script)])
+
+    def test_overall_deadline_kills_slow_or_hung_worker(self):
+        # N-R4: a slow body read / DNS / never-ending worker must be cut at the
+        # overall deadline, not after per-operation socket timeouts.
+        for body in ("time.sleep(30)\n",
+                     "sys.stdout.write('{\"rec'); sys.stdout.flush(); time.sleep(30)\n",
+                     "import os\nos.close(1); os.close(2); time.sleep(30)\n"):
+            with self._worker(body):
+                started = time.monotonic()
+                with self.assertRaisesRegex(quota.QuotaError, "timed out after 0.3s"):
+                    quota.fetch_cursor_keychain(timeout=0.3)
+                self.assertLess(time.monotonic() - started, 2)
+
+    def test_slow_worker_becomes_unknown_in_reports(self):
+        with self._worker("time.sleep(30)\n"), \
+                patch.object(quota, "CURSOR_TIMEOUT_SECONDS", 0.3), \
+                patch.object(quota, "fetch_usage", return_value={"codex": usage_record(("5h", 50, None))}):
+            started = time.monotonic()
+            reports = quota.current_reports(quota_config(cursorKeychain=True),
+                                            cache_file=Path(self.tempdir.name) / "slow.json", now=1763500000)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(reports["cursor"]["status"], quota.STATUS_UNKNOWN)
+        self.assertIn("timed out", reports["cursor"]["reason"])
+        self.assertEqual(reports["codex"]["status"], quota.STATUS_AVAILABLE)
+
+    def test_worker_output_is_validated_and_bounded(self):
+        cases = [
+            ("sys.stdout.write('{\"record\": {\"windows\": [{\"label\": \"Plan\", "
+             "\"remainingPercent\": 40, \"resetAt\": null}]}}')\n", None),
+            ("sys.stdout.write('{\"error\": \"Cursor rejected the stored token (HTTP 401)\"}')\n", "HTTP 401"),
+            ("sys.stdout.write('not json')\n", "invalid output"),
+            ("sys.stdout.write('{\"record\": {\"windows\": \"bad\"}}')\n", "invalid output"),
+            ("sys.stdout.write('x' * 70000)\n", "byte limit"),
+            ("sys.stderr.write('" + SECRET_SIGNATURE + "'); sys.exit(3)\n", "exited 3"),
+        ]
+        for body, expected in cases:
+            with self._worker(body):
+                if expected is None:
+                    record = quota.fetch_cursor_keychain(timeout=5)
+                    self.assertEqual(record["windows"][0]["remainingPercent"], 40)
+                    continue
+                with self.assertRaises(quota.QuotaError) as caught:
+                    quota.fetch_cursor_keychain(timeout=5)
+            self.assertIn(expected, str(caught.exception))
+            self.assertNotIn(SECRET_SIGNATURE, str(caught.exception))
+
+    def test_worker_entry_prints_only_record_or_classified_error(self):
+        for outcome, key in ((quota.normalize_cursor_usage({}), "record"),
+                             (quota.QuotaError("Cursor usage request failed (HTTP 500)"), "error"),
+                             (RuntimeError(SECRET_SIGNATURE), "error")):
+            kwargs = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
+            with patch.object(quota, "_fetch_cursor_in_process", **kwargs), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(quota._cursor_worker(), 0)
+            printed = json.loads(out.getvalue())
+            self.assertEqual(list(printed), [key])
+            self.assertNotIn(SECRET_SIGNATURE, out.getvalue())
+
+    def test_keychain_failure_is_unknown_even_if_quota_cli_reports_cursor(self):
+        providers = {"cursor": usage_record(("Plan", 0, None)), "codex": usage_record(("5h", 50, None))}
+        with patch.object(quota, "fetch_usage", return_value=providers), \
+                patch.object(quota, "fetch_cursor_keychain",
+                             side_effect=quota.QuotaError("Cursor rejected the stored token (HTTP 401)")):
+            reports = quota.current_reports(quota_config(cursorKeychain=True),
+                                            cache_file=Path(self.tempdir.name) / "c.json", now=1763500000)
+        self.assertEqual(reports["cursor"]["status"], quota.STATUS_UNKNOWN)
+        self.assertIn("HTTP 401", reports["cursor"]["reason"])
+        self.assertEqual(reports["codex"]["status"], quota.STATUS_AVAILABLE)
+
+    def test_config_keeps_version1_compatibility(self):
+        base = router.load_config(ROOT / "config.json")
+        self.assertNotIn("cursorKeychain", base["quota"])
+        for value, valid in ((True, True), (False, True), ("yes", False), (None, False)):
+            config = json.loads(json.dumps(base))
+            config["quota"]["cursorKeychain"] = value
+            if valid:
+                self.assertIs(router.validate_config(config)["quota"]["cursorKeychain"], value)
+            else:
+                with self.assertRaises(ValueError):
+                    router.validate_config(config)
+        config = json.loads(json.dumps(base))
+        config["quota"]["extra"] = True
+        with self.assertRaises(ValueError):
+            router.validate_config(config)
+        path = Path(self.tempdir.name) / "config.json"
+        args = type("A", (), {"config": str(path)})()
+        answers = iter(["9", "s"])
+        with patch("builtins.input", lambda *a, **k: next(answers)), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            router.settings_menu(args)
+        self.assertTrue(router.load_config(path)["quota"]["cursorKeychain"])
 
 
 class SettingsSaveTests(unittest.TestCase):
