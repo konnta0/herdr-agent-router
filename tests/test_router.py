@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -97,7 +98,7 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("ROUTER_SOURCE_PANE=w1:p1", args)
 
     def test_launch_pins_source_and_preserves_prompt_as_one_argument(self):
-        prompt = "-日本語 'quote'\n$(touch /tmp/router-must-not-execute); `whoami`"
+        prompt = "-日本語 'quote' $(touch /tmp/router-must-not-execute); `whoami`"
         with patch.object(router, "herdr", side_effect=[
             {"pane": {"pane_id": "w1:p2"}}, {}, {}
         ]) as host:
@@ -108,6 +109,18 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(calls[1][-3:], ("--", "--", prompt))
         self.assertEqual(calls[2], ("agent", "focus", "w1:p2"))
         self.assertEqual(result["pane_id"], "w1:p2")
+
+    def test_control_char_prompt_fails_before_any_pane(self):
+        # Herdr 0.7.5 start_agent rejects control chars in args; we must fail
+        # before pane creation rather than let the host reject or split.
+        for prompt in ("line one\nline two", "tab\there", "carriage\rreturn"):
+            with patch.object(router, "herdr") as host:
+                with self.assertRaisesRegex(router.RouterError, "control characters"):
+                    router.launch("codex", prompt, {"pane_id": "w1:p1"}, "/tmp")
+                host.assert_not_called()
+        with self.assertRaisesRegex(router.RouterError, "control characters"):
+            router.validate_prompt("multi\nline")
+        router.validate_prompt("one line, unicode 日本語 ok")
 
     def test_uncertain_start_or_prompt_failure_never_retries_or_closes(self):
         for responses in (
@@ -154,25 +167,29 @@ class LaunchTests(unittest.TestCase):
                 router.herdr("agent", "start")
         self.assertEqual(caught.exception.code, "agent_pane_busy")
 
+    @staticmethod
+    def _isolated_env(directory):
+        # Isolate from the user's real Herdr/plugin config and quota cache.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("HERDR_") and k != "XDG_CONFIG_HOME"}
+        env.update(HERDR_BIN_PATH="/nonexistent/herdr", XDG_CONFIG_HOME=directory,
+                   HOME=directory, PATH=directory + os.pathsep + "/usr/bin:/bin")
+        return env
+
     def test_dry_run_uses_no_herdr_or_shell(self):
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / "codex"
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
-            env = {**os.environ, "HERDR_BIN_PATH": "/nonexistent/herdr",
-                   "PATH": directory + os.pathsep + "/usr/bin:/bin"}
-            result = subprocess.run(
-                ["python3", str(ROOT / "scripts/router.py"), "run", "--dry-run", "--agent", "codex", "review", "テスト"],
-                env=env, capture_output=True, text=True,
-            )
+            env = self._isolated_env(directory)
+            command = ["python3", str(ROOT / "scripts/router.py"), "run", "--dry-run",
+                       "--config", str(ROOT / "config.json"), "--agent", "codex", "review", "テスト"]
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["agent"], "codex")
             # Without the stub the same selection reports the missing executable.
             env["PATH"] = "/usr/bin:/bin"
-            result = subprocess.run(
-                ["python3", str(ROOT / "scripts/router.py"), "run", "--dry-run", "--agent", "codex", "review", "テスト"],
-                env=env, capture_output=True, text=True,
-            )
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
             self.assertIn("executable missing", result.stderr)
 
@@ -182,12 +199,11 @@ class LaunchTests(unittest.TestCase):
                 stub = Path(directory) / name
                 stub.write_text("#!/bin/sh\nexit 0\n")
                 stub.chmod(0o755)
-            env = {**os.environ, "HERDR_BIN_PATH": "/nonexistent/herdr",
-                   "PATH": directory + os.pathsep + "/usr/bin:/bin"}
             result = subprocess.run(
                 ["python3", str(ROOT / "scripts/router.py"), "run", "--dry-run",
+                 "--config", str(ROOT / "config.json"),
                  "--task", "review", "implement", "example", "text"],
-                env=env, capture_output=True, text=True,
+                env=self._isolated_env(directory), capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["task"], "review")
@@ -472,6 +488,258 @@ class QuotaFetchTests(unittest.TestCase):
                     quota.fetch_usage("leaky-quota")
             self.assertNotIn("SYNTHETIC_SECRET", str(caught.exception))
             self.assertIn("exited 1", str(caught.exception))
+
+
+class SettingsSaveTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.path = Path(self.tempdir.name) / "config.json"
+
+    def test_save_creates_backup_and_valid_config(self):
+        config, fingerprint = router.load_editable_config(self.path)
+        self.assertIsNone(fingerprint)
+        config["quota"]["enabled"] = True
+        backup = router.save_config(self.path, config, fingerprint)
+        self.assertIsNone(backup)  # nothing existed to back up
+        self.assertEqual(router.load_config(self.path)["quota"]["enabled"], True)
+        # Second save: file exists → backup + fingerprint tracked
+        config, fingerprint = router.load_editable_config(self.path)
+        config["quota"]["unknownPolicy"] = "deny"
+        backup = router.save_config(self.path, config, fingerprint)
+        self.assertIsNotNone(backup)
+        self.assertTrue(backup.exists())
+        self.assertEqual(router.load_config(self.path)["quota"]["unknownPolicy"], "deny")
+
+    def test_conflict_detects_external_change(self):
+        config, fingerprint = router.load_editable_config(self.path)
+        router.save_config(self.path, config, fingerprint)
+        config, fingerprint = router.load_editable_config(self.path)
+        self.path.write_text(self.path.read_text() + " ")
+        with self.assertRaisesRegex(router.RouterError, "changed since"):
+            router.save_config(self.path, config, fingerprint)
+
+    def test_corrupt_existing_config_is_never_overwritten(self):
+        self.path.write_text("{not json")
+        with self.assertRaisesRegex(router.RouterError, "refusing to edit"):
+            router.load_editable_config(self.path)
+        self.assertEqual(self.path.read_text(), "{not json")
+
+    def test_invalid_edit_refused_before_any_write(self):
+        # U-R1: validation must happen before the file is touched.
+        config, fingerprint = router.load_editable_config(self.path)
+        router.save_config(self.path, config, fingerprint)
+        before = self.path.read_bytes()
+        config, fingerprint = router.load_editable_config(self.path)
+        config["agents"] = {}
+        with self.assertRaisesRegex(router.RouterError, "invalid config"):
+            router.save_config(self.path, config, fingerprint)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(list(self.path.parent.glob("*.bak.*")), [])
+
+    def test_deleted_file_is_a_conflict_not_a_recreate(self):
+        # U-R2: deletion between load and save must not silently recreate.
+        config, fingerprint = router.load_editable_config(self.path)
+        router.save_config(self.path, config, fingerprint)
+        config, fingerprint = router.load_editable_config(self.path)
+        self.path.unlink()
+        with self.assertRaisesRegex(router.RouterError, "changed since"):
+            router.save_config(self.path, config, fingerprint)
+        self.assertFalse(self.path.exists())
+
+    def test_backups_are_unique_within_one_second(self):
+        # U-R3: successive saves in the same second must not clobber backups.
+        config, fingerprint = router.load_editable_config(self.path)
+        router.save_config(self.path, config, fingerprint)
+        for value in ("deny", "allow"):
+            config, fingerprint = router.load_editable_config(self.path)
+            config["quota"]["unknownPolicy"] = value
+            router.save_config(self.path, config, fingerprint)
+        self.assertEqual(len(list(self.path.parent.glob("config.json.bak.*"))), 2)
+
+    def test_default_load_reads_user_config_path(self):
+        # U-R4: where settings are saved is where the router loads.
+        with tempfile.TemporaryDirectory() as directory:
+            config, fingerprint = router.load_editable_config(self.path)
+            config["routing"]["default"] = ["codex"]
+            router.save_config(self.path, config, fingerprint)
+            target = (Path(directory) / "herdr" / "plugins" / "config"
+                      / router.PLUGIN_ID / "config.json")
+            target.parent.mkdir(parents=True)
+            shutil.copy2(str(self.path), str(target))
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}, clear=True):
+                self.assertEqual(router.load_config()["routing"]["default"], ["codex"])
+
+    def test_settings_menu_saves_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            args = type("A", (), {"config": str(path)})()
+            answers = iter(["3", "4", "s"])
+            with patch("builtins.input", lambda *a, **k: next(answers)):
+                router.settings_menu(args)
+            saved = router.load_config(path)
+            self.assertTrue(saved["quota"]["enabled"])
+            self.assertEqual(saved["quota"]["unknownPolicy"], "deny")
+
+
+class KeybindingTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.target = Path(self.tempdir.name) / "config.toml"
+        self.env_patch = patch.dict(os.environ, {"HERDR_CONFIG_PATH": str(self.target)})
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        patcher = patch.object(router, "_config_check", return_value=(True, "ok"))
+        self.check = patcher.start()
+        self.addCleanup(patcher.stop)
+        reloader = patch.object(router, "_server_reload", return_value=(True, "ok"))
+        self.reload = reloader.start()
+        self.addCleanup(reloader.stop)
+
+    def _install(self, confirm=False):
+        args = type("A", (), {})()
+        return router.install_keybinding(args, confirm=confirm)
+
+    def test_install_appends_block_and_backs_up(self):
+        self.target.write_text("[keys]\nprefix = \"ctrl+b\"\n")
+        with patch("builtins.input", return_value="y"):
+            self._install(confirm=True)
+        text = self.target.read_text()
+        self.assertIn("prefix+alt+a", text)
+        self.assertIn("local.agent-router.run", text)
+        self.assertTrue(list(self.target.parent.glob("config.toml.bak.*")))
+        ok_call = self.check.call_args.args[0]
+        self.assertTrue(str(ok_call).endswith("config.toml"))
+
+    def test_existing_binding_is_not_duplicated(self):
+        self.target.write_text(
+            '[[keys.command]]\nkey = "prefix+alt+a"\ntype = "plugin_action"\n'
+            'command = "local.agent-router.run"\ndescription = "Route a task"\n')
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            self._install()
+        self.assertIn("already installed", out.getvalue())
+        self.assertEqual(self.target.read_text().count("[[keys.command]]"), 1)
+
+    def test_commented_binding_does_not_block_install(self):
+        # U-R6: comments mentioning our key/command are not real bindings.
+        self.target.write_text(
+            '# command = "local.agent-router.run"\n'
+            '# key = "prefix+alt+a"\n'
+            '[[keys.command]]\nkey = "prefix+alt+b"\ntype = "split"\n'
+            'command = "pane.split"\ndescription = "x"\n')
+        with patch("sys.stdout", new_callable=__import__("io").StringIO):
+            self._install()
+        self.assertIn('command = "local.agent-router.run"', self.target.read_text())
+
+    def test_external_change_during_install_is_a_conflict(self):
+        # U-R5: if the original TOML changes between check/confirm and write,
+        # refuse rather than overwrite with the stale candidate.
+        self.target.write_text("[keys]\n")
+        def _mutate(candidate):
+            self.target.write_text("[keys]\n# touched by another process\n")
+            return True, "ok"
+        self.check.side_effect = _mutate
+        with self.assertRaisesRegex(router.RouterError, "changed while validating"):
+            self._install()
+        self.assertEqual(self.target.read_text(), "[keys]\n# touched by another process\n")
+        self.assertEqual(list(self.target.parent.glob("config.toml.bak.*")), [])
+
+    def test_key_conflict_aborts(self):
+        self.target.write_text('split_horizontal = "prefix+alt+a"\n')
+        with self.assertRaisesRegex(router.RouterError, "already bound"):
+            self._install()
+
+    def test_failed_config_check_saves_nothing(self):
+        self.target.write_text("[keys]\n")
+        self.check.return_value = (False, "duplicate key")
+        with self.assertRaisesRegex(router.RouterError, "nothing was saved"):
+            self._install()
+        self.assertEqual(self.target.read_text(), "[keys]\n")
+
+    def test_declined_confirmation_writes_nothing(self):
+        with patch("builtins.input", return_value="n"):
+            self._install(confirm=True)
+        self.assertFalse(self.target.exists())
+
+    def test_install_reports_reload_result(self):
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            self._install()
+        self.assertIn("active", out.getvalue())
+        self.reload.assert_called_once()
+        self.reload.return_value = (False, "no server")
+        with patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            self.target2 = self.target.parent / "other.toml"
+            with patch.dict(os.environ, {"HERDR_CONFIG_PATH": str(self.target2)}):
+                self._install()
+        self.assertIn("activation failed", out.getvalue())
+        self.assertTrue(self.target2.exists())  # save itself succeeded
+
+
+class HomeMenuTests(unittest.TestCase):
+    def _run(self, answers):
+        feed = iter(answers)
+        with patch.object(router.sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", lambda *a, **k: next(feed)), \
+                patch.object(router, "run_task", return_value={"pane_id": "w1:p9"}) as run, \
+                patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            result = router.interactive(type("A", (), {"config": None})())
+        return result, run, out.getvalue()
+
+    def test_task_start_passes_choices_to_run_task(self):
+        result, run, _ = self._run(["t", "review", "codex", "調べて"])
+        self.assertEqual(result, {"pane_id": "w1:p9"})
+        self.assertEqual(run.call_args.args[1:], ("review", "調べて", "codex"))
+
+    def test_invalid_inputs_return_to_menu_without_launch(self):
+        result, run, out = self._run([
+            "t", "bogus",
+            "t", "general", "claude",
+            "t", "general", "auto", "two\tparts",
+            "t", "general", "auto", "   ",
+            "zzz", "x"])
+        self.assertEqual(result, {"exit": "x"})
+        run.assert_not_called()
+        for message in ("Unknown task type", "Unknown agent", "control characters",
+                        "must not be empty", "Unknown choice"):
+            self.assertIn(message, out)
+
+    def test_submenu_errors_keep_menu_alive(self):
+        with patch.object(router, "quota_view", side_effect=router.RouterError("bad config")), \
+                patch.object(router, "settings_menu", side_effect=router.RouterError("corrupt")), \
+                patch.object(router, "install_keybinding", side_effect=router.RouterError("dup")):
+            result, run, out = self._run(["q", "s", "k", ""])
+        self.assertEqual(result, {"exit": "enter"})
+        for message in ("bad config", "corrupt", "dup"):
+            self.assertIn(message, out)
+
+
+class MenuRenderTests(unittest.TestCase):
+    def test_quota_status_lines(self):
+        config = router.load_config(ROOT / "config.json")
+        config["quota"] = quota_config()
+        reports = {"cursor": {"status": "available", "reason": None,
+                              "summary": "Plan 80% left", "windows": [],
+                              "accountLabel": None, "fetchedAt": 1763500000, "source": "quota-cli"},
+                   "codex": {"status": "unknown", "reason": "provider not reported",
+                             "summary": "", "windows": [], "accountLabel": None,
+                             "fetchedAt": None, "source": "quota-cli"}}
+        text = router.render_quota_status(config, reports)
+        self.assertIn("Plan 80% left", text)
+        self.assertIn("provider not reported", text)
+        self.assertIn("enabled", text)
+
+    def test_candidates_render_shows_skip_reasons(self):
+        config = enable_quota(router.load_config(ROOT / "config.json"))
+        exhausted = {"status": "exhausted", "reason": "Plan 0% left", "summary": "",
+                     "windows": [], "accountLabel": None, "fetchedAt": 1, "source": "quota-cli"}
+        ok = {"status": "available", "reason": None, "summary": "", "windows": [],
+              "accountLabel": None, "fetchedAt": 1, "source": "quota-cli"}
+        reports = {"cursor": exhausted, "codex": ok}
+        with patch.object(router.shutil, "which", return_value="/bin/agent"):
+            text = router.render_candidates(config, reports)
+        self.assertIn("{:13} → codex".format("implement"), text)
+        self.assertIn("quota exhausted", text)
 
 
 if __name__ == "__main__":

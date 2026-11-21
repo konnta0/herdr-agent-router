@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Select an agent locally; Herdr owns its terminal and lifecycle. Python 3.9+."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import unicodedata
 import uuid
 
 import quota
@@ -25,56 +28,133 @@ class RouterError(Exception):
         self.code = code
 
 
+def validate_config(config):
+    """Strictly validate a parsed config dict; returns it normalized."""
+    if not isinstance(config, dict) or config.get("version") != 1:
+        raise ValueError("version must be 1")
+    if set(config) - {"version", "agents", "routing", "quota"} or not {"version", "agents", "routing"} <= set(config):
+        raise ValueError("expected version, agents and routing, with optional quota")
+    if not isinstance(config["agents"], dict) or set(config["agents"]) != set(AGENTS):
+        raise ValueError("agents must contain cursor and codex")
+    for agent in AGENTS:
+        settings = config["agents"][agent]
+        if not isinstance(settings, dict) or set(settings) != {"enabled"} or type(settings["enabled"]) is not bool:
+            raise ValueError("agents.*.enabled must be a boolean")
+    routing = config["routing"]
+    if not isinstance(routing, dict) or set(routing) != {"default", "policies"}:
+        raise ValueError("routing must contain default and policies")
+    policies = routing["policies"]
+    if not isinstance(policies, dict) or set(policies) - set(TASKS):
+        raise ValueError("unknown task policy")
+    for order in [routing["default"], *policies.values()]:
+        if not isinstance(order, list) or not order or any(not isinstance(a, str) or a not in AGENTS for a in order) or len(set(order)) != len(order):
+            raise ValueError("each policy must be a nonempty list of unique cursor/codex names")
+    quota_section = config.get("quota")
+    if quota_section is None:
+        config["quota"] = {
+            "enabled": False,
+            "command": quota.DEFAULT_COMMAND,
+            "ttlSeconds": quota.DEFAULT_TTL_SECONDS,
+            "unknownPolicy": quota.DEFAULT_UNKNOWN_POLICY,
+        }
+    else:
+        if not isinstance(quota_section, dict) or set(quota_section) != {"enabled", "command", "ttlSeconds", "unknownPolicy"}:
+            raise ValueError("quota must contain enabled, command, ttlSeconds and unknownPolicy")
+        if type(quota_section["enabled"]) is not bool:
+            raise ValueError("quota.enabled must be a boolean")
+        if not isinstance(quota_section["command"], str) or not quota_section["command"].strip():
+            raise ValueError("quota.command must be a nonempty string")
+        if type(quota_section["ttlSeconds"]) is not int or quota_section["ttlSeconds"] <= 0:
+            raise ValueError("quota.ttlSeconds must be a positive integer")
+        if quota_section["unknownPolicy"] not in quota.UNKNOWN_POLICIES:
+            raise ValueError("quota.unknownPolicy must be allow or deny")
+    return config
+
+
 def load_config(explicit=None):
-    directory = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
-    path = Path(explicit) if explicit else (
-        Path(directory) / "config.json" if directory else ROOT / "config.json"
-    )
+    path = Path(explicit) if explicit else user_config_path()
     if not explicit and not path.exists():
         path = ROOT / "config.json"
     try:
-        config = json.loads(path.read_text())
-        if not isinstance(config, dict) or config.get("version") != 1:
-            raise ValueError("version must be 1")
-        if set(config) - {"version", "agents", "routing", "quota"} or not {"version", "agents", "routing"} <= set(config):
-            raise ValueError("expected version, agents and routing, with optional quota")
-        if not isinstance(config["agents"], dict) or set(config["agents"]) != set(AGENTS):
-            raise ValueError("agents must contain cursor and codex")
-        for agent in AGENTS:
-            settings = config["agents"][agent]
-            if not isinstance(settings, dict) or set(settings) != {"enabled"} or type(settings["enabled"]) is not bool:
-                raise ValueError("agents.*.enabled must be a boolean")
-        routing = config["routing"]
-        if not isinstance(routing, dict) or set(routing) != {"default", "policies"}:
-            raise ValueError("routing must contain default and policies")
-        policies = routing["policies"]
-        if not isinstance(policies, dict) or set(policies) - set(TASKS):
-            raise ValueError("unknown task policy")
-        for order in [routing["default"], *policies.values()]:
-            if not isinstance(order, list) or not order or any(not isinstance(a, str) or a not in AGENTS for a in order) or len(set(order)) != len(order):
-                raise ValueError("each policy must be a nonempty list of unique cursor/codex names")
-        quota_section = config.get("quota")
-        if quota_section is None:
-            config["quota"] = {
-                "enabled": False,
-                "command": quota.DEFAULT_COMMAND,
-                "ttlSeconds": quota.DEFAULT_TTL_SECONDS,
-                "unknownPolicy": quota.DEFAULT_UNKNOWN_POLICY,
-            }
-        else:
-            if not isinstance(quota_section, dict) or set(quota_section) != {"enabled", "command", "ttlSeconds", "unknownPolicy"}:
-                raise ValueError("quota must contain enabled, command, ttlSeconds and unknownPolicy")
-            if type(quota_section["enabled"]) is not bool:
-                raise ValueError("quota.enabled must be a boolean")
-            if not isinstance(quota_section["command"], str) or not quota_section["command"].strip():
-                raise ValueError("quota.command must be a nonempty string")
-            if type(quota_section["ttlSeconds"]) is not int or quota_section["ttlSeconds"] <= 0:
-                raise ValueError("quota.ttlSeconds must be a positive integer")
-            if quota_section["unknownPolicy"] not in quota.UNKNOWN_POLICIES:
-                raise ValueError("quota.unknownPolicy must be allow or deny")
-        return config
+        return validate_config(json.loads(path.read_text()))
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise RouterError("Invalid config {}: {}".format(path, exc)) from exc
+
+
+def user_config_path(explicit=None):
+    """Where the in-Herdr settings editor writes. Never the bundled file."""
+    if explicit:
+        return Path(explicit)
+    directory = os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
+    if directory:
+        return Path(directory) / "config.json"
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "herdr" / "plugins" / "config" / PLUGIN_ID / "config.json"
+
+
+def _fingerprint(raw):
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def load_editable_config(path):
+    """Return (config dict, fingerprint). Missing file seeds from defaults;
+    an invalid existing file is never edited or overwritten."""
+    path = Path(path)
+    if path.exists():
+        raw = path.read_bytes()
+        try:
+            config = validate_config(json.loads(raw))
+        except (ValueError, TypeError, KeyError) as exc:
+            raise RouterError("Existing config is invalid; refusing to edit or overwrite {}: {}".format(path, exc))
+        return config, _fingerprint(raw)
+    config = load_config(ROOT / "config.json")
+    return config, None
+
+
+def _atomic_write(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=path.name, suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w") as stream:
+            stream.write(data)
+        os.replace(temporary, str(path))
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def _unique_backup(path):
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    backup = path.with_name("{}.bak.{}".format(path.name, stamp))
+    counter = 1
+    while backup.exists():
+        backup = path.with_name("{}.bak.{}.{}".format(path.name, stamp, counter))
+        counter += 1
+    return backup
+
+
+def save_config(path, config, original_fingerprint):
+    """Conflict-checked, backed-up, atomic save. Refuses when the file on
+    disk no longer matches what was loaded (changed or deleted)."""
+    path = Path(path)
+    current = _fingerprint(path.read_bytes()) if path.exists() else None
+    if current != original_fingerprint:
+        raise RouterError("Config changed since it was loaded; refusing to overwrite " + str(path))
+    rendered = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    try:
+        validate_config(json.loads(rendered))
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RouterError("Refusing to save invalid config: " + str(exc))
+    backup = None
+    if path.exists():
+        backup = _unique_backup(path)
+        shutil.copy2(str(path), str(backup))
+    _atomic_write(path, rendered)
+    return backup
 
 
 def choose(config, task, override=None, quota_reports=None):
@@ -141,6 +221,7 @@ def source_directory(pane, explicit=None):
 
 
 def launch(agent, prompt, source, cwd):
+    validate_prompt(prompt)
     name = "router-" + uuid.uuid4().hex[:12]
     result = herdr("pane", "split", source["pane_id"], "--direction", "right",
                    "--cwd", cwd, "--no-focus")
@@ -183,19 +264,305 @@ def open_input():
           "--env", "ROUTER_SOURCE_CWD=" + cwd, "--focus")
 
 
+def _quota_line(agent, state):
+    fetched = (" @ " + time.strftime("%H:%M:%S", time.gmtime(state["fetchedAt"]))
+               if state.get("fetchedAt") else "")
+    text = "  {:7} {:9} {}".format(agent, state["status"], state.get("summary") or "")
+    if state["status"] == quota.STATUS_UNKNOWN and state.get("reason"):
+        text += " ({})".format(state["reason"])
+    return text + fetched
+
+
+def render_quota_status(config, reports):
+    lines = ["Quota: {}, unknownPolicy={}, ttl={}s".format(
+        "enabled" if config["quota"]["enabled"] else "disabled",
+        config["quota"]["unknownPolicy"], config["quota"]["ttlSeconds"])]
+    if reports is None:
+        lines.append("  disabled — enable via settings or config.json")
+    else:
+        for agent in AGENTS:
+            lines.append(_quota_line(agent, reports[agent]))
+    return "\n".join(lines)
+
+
+def render_candidates(config, reports):
+    lines = ["Routing (task → pick; reasons for skipped candidates):"]
+    for task in TASKS:
+        try:
+            agent, skipped = choose(config, task, quota_reports=reports)
+            detail = ("; ".join(skipped)) if skipped else ""
+            lines.append("  {:13} → {}{}".format(task, agent, "   [" + detail + "]" if detail else ""))
+        except RouterError as exc:
+            lines.append("  {:13} → none ({})".format(task, exc))
+    return "\n".join(lines)
+
+
+def quota_view(args):
+    config = load_config(args.config)
+    reports = quota_reports(config, cache_file=args.cache_file)
+    print(render_quota_status(config, reports))
+    print()
+    print(render_candidates(config, reports))
+    while True:
+        try:
+            command = input("\n[r]efresh quota, Enter=back: ").strip().lower()
+        except EOFError:
+            return
+        if command != "r":
+            return
+        if not config["quota"]["enabled"]:
+            print("Quota is disabled; nothing to refresh.")
+            continue
+        print("Fetching...")
+        reports = quota.current_reports(config["quota"], force_refresh=True,
+                                        cache_file=args.cache_file)
+        print(render_quota_status(config, reports))
+        print()
+        print(render_candidates(config, reports))
+
+
+def settings_menu(args):
+    path = user_config_path(getattr(args, "config", None))
+    config, fingerprint = load_editable_config(path)
+    print("Editing {} (changes are validated, backed up, then saved)".format(path))
+    while True:
+        order = config["routing"]["default"]
+        print("\nAgents: [1] cursor.enabled={}  [2] codex.enabled={}".format(
+            config["agents"]["cursor"]["enabled"], config["agents"]["codex"]["enabled"]))
+        q = config["quota"]
+        print("Quota:  [3] enabled={}  [4] unknownPolicy={}  [5] command={}  [6] ttlSeconds={}".format(
+            q["enabled"], q["unknownPolicy"], q["command"], q["ttlSeconds"]))
+        print("Routing default order: [7] " + " > ".join(order))
+        print("Per-task policies: [8] review/change")
+        try:
+            command = input("[s]ave, Enter=discard and back: ").strip().lower()
+        except EOFError:
+            return
+        if command == "s":
+            backup = save_config(path, config, fingerprint)
+            print("Saved {}{}".format(path, " (backup: {})".format(backup) if backup else ""))
+            return
+        if command == "":
+            return
+        try:
+            _apply_setting(config, command)
+        except RouterError as exc:
+            print(exc)
+
+
+def _apply_setting(config, command):
+    if command == "1":
+        config["agents"]["cursor"]["enabled"] = not config["agents"]["cursor"]["enabled"]
+    elif command == "2":
+        config["agents"]["codex"]["enabled"] = not config["agents"]["codex"]["enabled"]
+    elif command == "3":
+        config["quota"]["enabled"] = not config["quota"]["enabled"]
+    elif command == "4":
+        config["quota"]["unknownPolicy"] = (
+            "deny" if config["quota"]["unknownPolicy"] == "allow" else "allow")
+    elif command == "5":
+        value = input("quota.command [{}]: ".format(config["quota"]["command"])).strip()
+        if value:
+            config["quota"]["command"] = value
+    elif command == "6":
+        value = input("quota.ttlSeconds [{}]: ".format(config["quota"]["ttlSeconds"])).strip()
+        if value:
+            try:
+                ttl = int(value)
+            except ValueError:
+                raise RouterError("ttlSeconds must be a positive integer")
+            if ttl <= 0:
+                raise RouterError("ttlSeconds must be a positive integer")
+            config["quota"]["ttlSeconds"] = ttl
+    elif command == "7":
+        order = config["routing"]["default"]
+        config["routing"]["default"] = list(reversed(order))
+    elif command == "8":
+        _policy_menu(config)
+    else:
+        raise RouterError("Unknown setting: " + command)
+
+
+def _policy_menu(config):
+    while True:
+        print("\nTask policies (task > first choice > fallback):")
+        for task in TASKS:
+            order = config["routing"]["policies"].get(task, config["routing"]["default"])
+            print("  {}: {}".format(task, " > ".join(order)))
+        try:
+            task = input("Task to flip order (Enter=back): ").strip()
+        except EOFError:
+            return
+        if not task:
+            return
+        if task not in TASKS:
+            print("Unknown task: " + task)
+            continue
+        order = config["routing"]["policies"].get(task, config["routing"]["default"])
+        config["routing"]["policies"][task] = list(reversed(order))
+
+
+KEYBINDING_KEY = "prefix+alt+a"
+KEYBINDING_ACTION = PLUGIN_ID + ".run"
+KEYBINDING_BLOCK = ('[[keys.command]]\nkey = "{}"\ntype = "plugin_action"\n'
+                    'command = "{}"\ndescription = "Route a task"\n').format(
+                        KEYBINDING_KEY, KEYBINDING_ACTION)
+
+
+def herdr_config_path():
+    if os.environ.get("HERDR_CONFIG_PATH"):
+        return Path(os.environ["HERDR_CONFIG_PATH"])
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "herdr" / "config.toml"
+
+
+def _config_check(candidate):
+    env = dict(os.environ)
+    env["HERDR_CONFIG_PATH"] = str(candidate)
+    command = [os.environ.get("HERDR_BIN_PATH", "herdr"), "config", "check"]
+    try:
+        proc = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RouterError("herdr config check failed to run: {}".format(exc))
+    detail = proc.stdout.strip().splitlines()
+    return proc.returncode == 0, detail[0] if detail else ""
+
+
+def _strip_toml_comments(text):
+    """Remove # comments so commented-out bindings don't count as real.
+    Handles basic/literal strings (incl. escapes) and triple-quoted blocks."""
+    result = []
+    i, size = 0, len(text)
+    while i < size:
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i:i + 3]
+            end = text.find(quote, i + 3)
+            if end == -1:
+                result.append(text[i:])
+                break
+            result.append(text[i:end + 3])
+            i = end + 3
+        elif text[i] in "\"'":
+            quote = text[i]
+            j = i + 1
+            while j < size:
+                if text[j] == "\\" and quote == '"':
+                    j += 2
+                    continue
+                if text[j] == quote:
+                    break
+                j += 1
+            result.append(text[i:j + 1] if j < size else text[i:])
+            i = j + 1
+        elif text[i] == "#":
+            end = text.find("\n", i)
+            if end == -1:
+                break
+            result.append("\n")
+            i = end + 1
+        else:
+            result.append(text[i])
+            i += 1
+    return "".join(result)
+
+
+def install_keybinding(args, confirm=True):
+    target = herdr_config_path()
+    original = target.read_bytes() if target.exists() else None
+    fingerprint = _fingerprint(original)
+    text = original.decode() if original is not None else ""
+    effective = _strip_toml_comments(text)
+    if '"{}"'.format(KEYBINDING_ACTION) in effective:
+        print("Keybinding already installed in " + str(target))
+        return
+    if '"{}"'.format(KEYBINDING_KEY) in effective:
+        raise RouterError("Key {} is already bound in {}; pick another key or edit it manually".format(
+            KEYBINDING_KEY, target))
+    candidate_text = text + ("" if not text or text.endswith("\n") else "\n") + "\n" + KEYBINDING_BLOCK
+    with tempfile.TemporaryDirectory() as directory:
+        candidate = Path(directory) / "config.toml"
+        candidate.write_text(candidate_text)
+        ok, detail = _config_check(candidate)
+    if not ok:
+        raise RouterError("herdr config check rejected the updated config ({}); nothing was saved".format(detail))
+    if confirm:
+        try:
+            answer = input("Add {} → {} to {}? [y/N] ".format(
+                KEYBINDING_KEY, KEYBINDING_ACTION, target)).strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            print("Not installed.")
+            return
+    current = _fingerprint(target.read_bytes()) if target.exists() else None
+    if current != fingerprint:
+        raise RouterError("Herdr config changed while validating; nothing was saved")
+    backup = None
+    if target.exists():
+        backup = _unique_backup(target)
+        shutil.copy2(str(target), str(backup))
+    _atomic_write(target, candidate_text)
+    print("Installed{}".format(" (backup: {})".format(backup) if backup else ""))
+    ok, detail = _server_reload()
+    if ok:
+        print("Reloaded Herdr config — {} is active.".format(KEYBINDING_KEY))
+    else:
+        print("Saved, but activation failed ({}). Run `herdr server reload-config` manually.".format(
+            detail or "no detail"))
+
+
+def _server_reload():
+    command = [os.environ.get("HERDR_BIN_PATH", "herdr"), "server", "reload-config"]
+    env = dict(os.environ)
+    env.pop("HERDR_CONFIG_PATH", None)
+    try:
+        proc = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    detail = proc.stdout.strip().splitlines()
+    return proc.returncode == 0, detail[0] if detail else ""
+
+
 def interactive(args):
     if not sys.stdin.isatty():
         raise RouterError("Interactive mode requires a terminal")
-    print("Local Agent Router — cancel with Ctrl+C\n")
-    print(" / ".join(TASKS))
-    task = input("Task type [general]: ").strip() or "general"
-    if task not in TASKS:
-        raise RouterError("Unknown task type: " + task)
-    agent = input("Agent [auto / cursor / codex]: ").strip() or "auto"
-    if agent not in ("auto", *AGENTS):
-        raise RouterError("Unknown agent: " + agent)
-    prompt = input("Task: ")
-    return run_task(args, task, prompt, None if agent == "auto" else agent)
+    print("Local Agent Router — Ctrl+C cancels\n")
+    while True:
+        try:
+            choice = input("[t]ask route  [q]uota  [s]ettings  [k]eybinding  [x]exit > ").strip().lower()
+        except EOFError:
+            return {"exit": "eof"}
+        if choice in ("x", "exit", ""):
+            return {"exit": choice or "enter"}
+        try:
+            if choice in ("t", "task"):
+                print(" / ".join(TASKS))
+                task = input("Task type [general]: ").strip() or "general"
+                if task not in TASKS:
+                    raise RouterError("Unknown task type: " + task)
+                agent = input("Agent [auto / cursor / codex]: ").strip() or "auto"
+                if agent not in ("auto", *AGENTS):
+                    raise RouterError("Unknown agent: " + agent)
+                prompt = input("Task: ")
+                validate_prompt(prompt)
+            elif choice in ("q", "quota"):
+                quota_view(args)
+                continue
+            elif choice in ("s", "settings"):
+                settings_menu(args)
+                continue
+            elif choice in ("k", "keybinding"):
+                install_keybinding(args)
+                continue
+            else:
+                print("Unknown choice: " + choice)
+                continue
+        except RouterError as exc:
+            print(exc)
+            continue
+        return run_task(args, task, prompt, None if agent == "auto" else agent)
 
 
 def quota_reports(config, force_refresh=False, cache_file=None):
@@ -205,9 +572,20 @@ def quota_reports(config, force_refresh=False, cache_file=None):
                                  cache_file=cache_file)
 
 
-def run_task(args, task, prompt, override):
+def validate_prompt(prompt):
+    """Herdr rejects argv containing control characters (char::is_control in
+    start_agent), so the task text must be one line with no control chars."""
     if not prompt.strip():
         raise RouterError("Task must not be empty")
+    bad = sorted({unicodedata.name(c, "U+{:04X}".format(ord(c)))
+                  for c in prompt if unicodedata.category(c) == "Cc"})
+    if bad:
+        raise RouterError("Task prompt must be one line; control characters "
+                          "are rejected by Herdr (found: {})".format(", ".join(bad)))
+
+
+def run_task(args, task, prompt, override):
+    validate_prompt(prompt)
     config = load_config(args.config)
     reports = quota_reports(config, cache_file=getattr(args, "cache_file", None))
     agent, skipped = choose(config, task, override, reports)
@@ -241,6 +619,10 @@ def main():
     quota_sub.add_argument("--config", help="Explicit JSON config path")
     quota_sub.add_argument("--cache-file", help="Quota cache path (otherwise the state dir)")
     quota_sub.add_argument("--refresh", action="store_true", help="Fetch now, ignoring the cache TTL")
+    keys_sub = subs.add_parser("setup-keys", help="Install the Herdr keybinding for the router")
+    keys_sub.add_argument("--yes", action="store_true", help="Install without the confirmation prompt")
+    settings_sub = subs.add_parser("settings", help="Edit the user config (interactive)")
+    settings_sub.add_argument("--config", help="Explicit JSON config path")
     for command in ("run", "interactive"):
         sub = subs.add_parser(command)
         sub.add_argument("--config", help="Explicit JSON config path")
@@ -258,6 +640,12 @@ def main():
             open_input()
         elif args.command == "quota":
             print(json.dumps(quota_status(args), ensure_ascii=False))
+        elif args.command == "setup-keys":
+            install_keybinding(args, confirm=sys.stdin.isatty() and not args.yes)
+        elif args.command == "settings":
+            if not sys.stdin.isatty():
+                raise RouterError("settings requires a terminal")
+            settings_menu(args)
         elif args.command == "interactive":
             print(json.dumps(interactive(args), ensure_ascii=False))
         else:

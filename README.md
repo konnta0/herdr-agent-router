@@ -21,11 +21,21 @@ herdr plugin link .
 herdr plugin action invoke local.agent-router.run
 ```
 
-Herdr 内の入力用 overlay でタスク種別、エージェント（auto / cursor / codex）、タスク本文を入力します。本文は現在一行入力です。本文を各 CLI の初期プロンプト引数として渡し、右側の通常ペインに起動します。入力用 overlay は終了し、以降は CLI と直接対話できます。Ctrl+C で入力を取り消せます。
+Herdr 内の入力用 overlay はホームメニューとして動作し、次を選択できます。
+
+| キー | 機能 |
+| --- | --- |
+| `t` | タスク開始。種別、エージェント（auto / cursor / codex）、本文を入力して起動 |
+| `q` | 利用枠の状態と選択候補の表示。`r` で手動再取得 |
+| `s` | 設定の編集・保存（後述） |
+| `k` | キーバインドの導入（後述） |
+| `x` / Enter | 終了 |
+
+本文は一行入力です。Herdr 0.7.5 は `agent start` の引数に改行・タブ等の制御文字を含められないため、制御文字を含む本文はペイン作成前にエラーで終了します。本文を各 CLI の初期プロンプト引数として渡し、右側の通常ペインに起動します。入力用 overlay は終了し、以降は CLI と直接対話できます。Ctrl+C で入力を取り消せます。
 
 初期プロンプトを `agent prompt` で後から入力する設計案は変更しています。Herdr 0.7.5 は Cursor の Workspace Trust 画面も入力可能と判定したためです。起動引数なら、CLI 自身が信頼確認・認証を処理してから本文を扱えます。ルーターは承認キーを送信しません。
 
-キーバインドを使う場合は Herdr の `config.toml` に次を追加します（既存キーとの重複は調整してください）。
+キーバインドはメニューの `k`（または CLI の `python3 scripts/router.py setup-keys`）で導入できます。既存の `config.toml` に次のブロックを追加し、元ファイルを直接書き換えず候補ファイルへ `HERDR_CONFIG_PATH` を指定した `herdr config check` で検証します。TOML 不正・キー重複なら保存せず、成功時だけバックアップを取って原子的に置き換え、`herdr server reload-config` で有効化します（有効化だけ失敗した場合は保存済みの旨を表示します）。コメント行の文字列は既存バインドとして誤判定しません。導入中に元ファイルが変化した場合も競合として中断します。
 
 ```toml
 [[keys.command]]
@@ -35,9 +45,7 @@ command = "local.agent-router.run"
 description = "Route a task"
 ```
 
-```sh
-herdr server reload-config
-```
+手動で追加する場合は同じブロックを `config.toml` に書き、`herdr server reload-config` を実行してください。
 
 プラグインアクションは登録時のディレクトリで実行されます。ルーターは呼び出し元ペインの ID と foreground CWD（なければ pane CWD）を取得して保持し、新規ペインへ明示的に渡します。フォーカスの変化や `terminal.new_cwd` 設定に依存しません。
 
@@ -66,11 +74,13 @@ Herdr 外から実行するときは `--source-pane w1:p1` を指定できます
 
 明示指定した場合はそのエージェントだけを対象とし、無効・未インストール・枯渇なら理由を示して終了します。別エージェントへの無断変更はしません。自動選択では無効・実行ファイルなし・利用枠枯渇の候補を理由付きでスキップし、次候補へ進みます。本文を外部に送信して分類する処理はありません。
 
-設定の優先順は `--config PATH` → `HERDR_PLUGIN_CONFIG_DIR/config.json` → 同梱の [config.json](config.json) です。追加依存なしで読み込めるよう、設計案の YAML は JSON に変更しています。未対応の設定項目はエラーにします。
+設定の優先順は `--config PATH` → `HERDR_PLUGIN_CONFIG_DIR/config.json` → `~/.config/herdr/plugins/config/local.agent-router/config.json`（`XDG_CONFIG_HOME` 優先）→ 同梱の [config.json](config.json) です。追加依存なしで読み込めるよう、設計案の YAML は JSON に変更しています。未対応の設定項目はエラーにします。
+
+メニューの `s`（または `python3 scripts/router.py settings`）で、エージェント有効化、ルーティングの既定順と種別ごとの優先順位、quota の有効化・`unknownPolicy`・コマンド・TTL を Herdr 内で編集できます。保存はユーザー設定ディレクトリの `config.json` へ行い、既存ファイルが読み込み時から変化・削除されていた場合は上書きせず、破損している場合は編集自体を拒否します。保存内容は厳密検証を通過してから、タイムスタンプ付きのバックアップ（同一秒は連番）を取り、一時ファイル経由で原子的に置き換えます。
 
 ```sh
 herdr plugin config-dir local.agent-router
-# 表示されたディレクトリへ config.json をコピーして編集
+# 表示されたディレクトリへ config.json をコピーして編集（手動でも可）
 ```
 
 ## 利用枠（quota）連携
@@ -118,7 +128,7 @@ python3 -m unittest discover -s tests -v
 ## 既知の制約
 
 - タスク本文をCLI引数に渡すため、起動コマンドやプロセス情報に本文が含まれる。
-- 入力画面は一行本文。CLI引数での複数行入力は保持する。
+- タスク本文は一行のみです。Herdr 0.7.5 が `agent start` 引数の制御文字を起動前に拒否するため、改行・タブを含む本文はルーター側でもペイン作成前にエラーになります（空白変換や `agent prompt` 経由の後入力はしません）。
 - quota-cli が未取得の provider（未認証等）は unknown であり、枯渇との区別は状態表示で確認できます。
 - Linux 実機検証は未実施です。
 
