@@ -11,8 +11,20 @@ title = "Route a task to Cursor / Codex"
 contexts = ["workspace", "pane"]
 command = ["python3", "scripts/router.py", "open"]
 
+[[actions]]
+id = "watch"
+title = "Watch agents waiting for input"
+contexts = ["workspace", "pane"]
+command = ["python3", "scripts/router.py", "open-watch"]
+
 [[panes]]
 id = "input"
 title = "Local Agent Router"
 placement = "overlay"
 command = ["python3", "scripts/router.py", "interactive"]
+
+[[panes]]
+id = "watch"
+title = "Agent Router Watch"
+placement = "split"
+command = ["python3", "scripts/router.py", "watch"]

@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import quota  # noqa: E402
 
+import monitor  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("router", ROOT / "scripts/router.py")
 router = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(router)
@@ -1096,6 +1098,290 @@ class HomeMenuTests(unittest.TestCase):
         self.assertEqual(result, {"exit": "enter"})
         for message in ("bad config", "corrupt", "dup"):
             self.assertIn(message, out)
+
+
+DEVIN_PICKER = (
+    "Running rg over the repo\n"
+    "❭ Allow       ← ◼◼◼◼ → Once     Exec(rg)\n"
+    "  Bypass mode\n"
+    "  Deny\n"
+    "\n"
+    "↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel\n"
+)
+DEVIN_IDLE_FOOTER = "\n❭ \ncontext: 12% · model x\n"
+
+
+def agent_entry(pane_id, agent="devin", status="idle", seq=1, workspace="w1"):
+    return {"pane_id": pane_id, "agent": agent, "agent_status": status,
+            "state_change_seq": seq, "workspace_id": workspace}
+
+
+class MonitorDetectionTests(unittest.TestCase):
+    def test_real_devin_picker_is_a_candidate(self):
+        self.assertTrue(monitor.devin_candidate(DEVIN_PICKER))
+        self.assertTrue(monitor.devin_candidate(DEVIN_PICKER.replace("❭ Allow", "  Allow")
+                                                .replace("  Deny", "❭ Deny")))
+
+    def test_input_box_history_and_normal_replies_are_not_candidates(self):
+        cases = {
+            "typed into input box": "❭ allow\n  deny" + DEVIN_IDLE_FOOTER,
+            "quoted picker in history": DEVIN_PICKER + "Got it, continuing." + DEVIN_IDLE_FOOTER,
+            "normal reply listing options": "Options:\nAllow\nDeny\nBypass mode\n",
+            "footer without deny": "❭ Allow  Once\n  Bypass mode\n↑↓ select · ↵ confirm · esc cancel\n",
+            "footer without allow": "  Deny\n↑↓ select · ↵ confirm · esc cancel\n",
+            "footer not at bottom": DEVIN_PICKER + "a\nb\nc\n",
+            "prose mentioning footer": "❭ Allow\n  Deny\nthe ↑↓ select · ↵ confirm · esc cancel footer\n",
+            "empty / read noise": "",
+        }
+        for name, text in cases.items():
+            self.assertFalse(monitor.devin_candidate(text), name)
+
+    def test_categories(self):
+        self.assertEqual(monitor.categorize("cursor", "blocked"), monitor.WAITING)
+        self.assertEqual(monitor.categorize("devin", "blocked", None), monitor.WAITING)
+        self.assertIsNone(monitor.categorize("devin", "done", None))  # M-R2
+        self.assertIsNone(monitor.categorize("codex", "working"))
+        self.assertEqual(monitor.categorize("devin", "idle", None), monitor.UNKNOWN)
+        self.assertEqual(monitor.categorize("devin", "idle", True), monitor.CANDIDATE)
+        self.assertIsNone(monitor.categorize("devin", "idle", False))
+        self.assertEqual(monitor.categorize("cursor", "unknown"), monitor.UNDETECTABLE)
+
+
+class MonitorEpisodeTests(unittest.TestCase):
+    def _panes(self, **categories):
+        return {pane: {"agent": "cursor", "status": "x", "seq": 1, "category": category}
+                for pane, category in categories.items()}
+
+    def test_one_notification_per_episode_and_renotify_after_clear(self):
+        state = monitor.WatchState()
+        kinds = lambda events: [(kind, pane) for kind, pane, _, _ in events]
+        self.assertEqual(kinds(state.step(self._panes(**{"w1:p2": monitor.WAITING}), 1)), [("new", "w1:p2")])
+        self.assertEqual(state.step(self._panes(**{"w1:p2": monitor.CANDIDATE}), 2), [])
+        self.assertEqual(state.step(self._panes(**{"w1:p2": monitor.WAITING}), 3), [])
+        self.assertEqual(state.step(self._panes(**{"w1:p2": monitor.UNKNOWN}), 4), [])
+        self.assertEqual(state.step(self._panes(**{"w1:p2": monitor.UNDETECTABLE}), 5), [])
+        self.assertEqual(state.step(None, 6, error="timeout"), [])
+        self.assertIn("状態不明", state.banner)
+        self.assertEqual(state.entries["w1:p2"]["since"], 1)
+        self.assertEqual(kinds(state.step(self._panes(**{"w1:p2": None}), 7)), [("cleared", "w1:p2")])
+        self.assertEqual(kinds(state.step(self._panes(**{"w1:p2": monitor.WAITING}), 8)), [("new", "w1:p2")])
+
+    def test_gone_only_from_a_complete_list(self):
+        state = monitor.WatchState()
+        state.step(self._panes(**{"w1:p2": monitor.WAITING}), 1)
+        self.assertEqual(state.step(None, 2, error="malformed agent entry"), [])
+        self.assertIn("w1:p2", state.entries)
+        events = state.step({}, 3)
+        self.assertEqual([(kind, pane) for kind, pane, _, _ in events], [("gone", "w1:p2")])
+
+    def test_agent_change_on_same_pane_clears_the_episode(self):
+        state = monitor.WatchState()
+        state.step(self._panes(**{"w1:p2": monitor.WAITING}), 1)
+        panes = {"w1:p2": {"agent": "codex", "status": "blocked", "seq": 2, "category": monitor.WAITING}}
+        self.assertEqual([kind for kind, _, _, _ in state.step(panes, 2)], ["cleared", "new"])
+
+
+class MonitorObserveTests(unittest.TestCase):
+    def _observe(self, state, agents, now, reads, max_reads=monitor.MAX_READS_PER_CYCLE):
+        def read(pane_id):
+            reads.append(pane_id)
+            return results.get(pane_id)
+        results = self.results
+        with patch.object(monitor, "list_agents",
+                          return_value={a["pane_id"]: {"agent": a["agent"], "status": a["agent_status"],
+                                                       "seq": a["state_change_seq"]} for a in agents}):
+            return monitor.observe("w1", state, now, read=read, max_reads=max_reads)
+
+    def test_state_change_forces_fresh_read_and_no_stale_renotify(self):
+        # M-R3: waiting -> working (cleared) -> idle within the read TTL must
+        # re-read the screen instead of reusing the earlier True.
+        state, reads = monitor.WatchState(), []
+        self.results = {"w1:p2": True}
+        panes, _ = self._observe(state, [agent_entry("w1:p2", seq=1)], 100, reads)
+        self.assertEqual([k for k, *_ in state.step(panes, 100)], ["new"])
+        panes, _ = self._observe(state, [agent_entry("w1:p2", status="working", seq=2)], 101, reads)
+        self.assertEqual([k for k, *_ in state.step(panes, 101)], ["cleared"])
+        self.results = {"w1:p2": False}
+        panes, _ = self._observe(state, [agent_entry("w1:p2", seq=3)], 102, reads)
+        self.assertEqual(state.step(panes, 102), [])
+        self.assertEqual(reads, ["w1:p2", "w1:p2"])
+        # A changed pane that cannot be read this cycle is unknown, not stale True.
+        self.results = {"w1:p2": True}
+        self._observe(state, [agent_entry("w1:p2", seq=3)], 110, reads)
+        panes, _ = self._observe(state, [agent_entry("w1:p2", seq=4)], 111, reads, max_reads=0)
+        self.assertEqual(panes["w1:p2"]["category"], monitor.UNKNOWN)
+
+    def test_expired_unread_result_is_unknown_but_keeps_episode(self):
+        # M-R6: an expired True that is not re-read this cycle must not count.
+        state, reads = monitor.WatchState(), []
+        state.step({"w1:p2": {"agent": "devin", "status": "idle", "seq": 2,
+                              "category": monitor.CANDIDATE}}, 1)
+        state.read_at["w1:p2"], state.read_key["w1:p2"], state.read_result["w1:p2"] = 1, ("idle", 2), True
+        self.results = {}
+        panes, _ = self._observe(state, [agent_entry("w1:p2", seq=2)], 100, reads, max_reads=0)
+        self.assertEqual(panes["w1:p2"]["category"], monitor.UNKNOWN)
+        self.assertEqual(state.step(panes, 100), [])
+        self.assertTrue(state.entries["w1:p2"]["episode"])
+
+    def test_read_cap_is_fair_across_panes(self):
+        # M-R4: with more due panes than the cap, every pane is read in turn.
+        state, reads = monitor.WatchState(), []
+        self.results = {}
+        agents = [agent_entry("w1:p{}".format(i)) for i in range(6)]
+        for now in (100, 105, 110):
+            self._observe(state, agents, now, reads)
+        self.assertEqual(set(reads), {a["pane_id"] for a in agents})
+        self.assertLessEqual(max(reads.count(a["pane_id"]) for a in agents) -
+                             min(reads.count(a["pane_id"]) for a in agents), 1)
+
+
+class MonitorHerdrIOTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+
+    def _stub(self, body):
+        script = Path(self.tempdir.name) / "herdr"
+        script.write_text("#!/usr/bin/env python3\nimport sys, time, json\n" + body)
+        script.chmod(0o755)
+        return patch.dict(os.environ, {"HERDR_BIN_PATH": str(script)})
+
+    def _list(self, agents):
+        payload = Path(self.tempdir.name) / "agents.json"
+        payload.write_text(json.dumps({"result": {"agents": agents}}))
+        return self._stub("sys.stdout.write(open({!r}).read())\n".format(str(payload)))
+
+    def test_list_filters_workspace_and_rejects_malformed_entries(self):
+        good = [agent_entry("w1:p1", agent="cursor", status="blocked"), agent_entry("w2:p1", workspace="w2"),
+                {"pane_id": "w1:p9", "agent": None, "workspace_id": "w1"}]
+        with self._list(good):
+            panes = monitor.list_agents("w1")
+        self.assertEqual(list(panes), ["w1:p1"])
+        for bad in (["oops"], [{"pane_id": "w1:p3"}], [agent_entry("w1:p1\x1b]0;evil\x07")],
+                    [dict(agent_entry("w1:p1"), agent=7)]):
+            with self._list(good + bad), self.assertRaisesRegex(monitor.WatchError, "malformed"):
+                monitor.list_agents("w1")
+
+    def test_limits_and_diagnostics_are_fixed_and_safe(self):
+        cases = [
+            ("time.sleep(30)\n", "timeout", 0.3),
+            ("sys.stdout.write('x' * (5 * 1024 * 1024))\n", "output limit", 10),
+            ("sys.stderr.write(json.dumps({'error': {'code': 'agent_not_found', "
+             "'message': 'SECRET \\x1b]0;x\\x07'}})); sys.exit(1)\n", "agent_not_found", 10),
+            ("print('SECRET \\x1b[2J'); sys.exit(2)\n", "exit 2", 10),
+            ("print('not json SECRET')\n", "invalid response", 10),
+        ]
+        for body, expected, timeout in cases:
+            with self._stub(body), patch.object(monitor, "LIST_TIMEOUT", timeout):
+                with self.assertRaises(monitor.WatchError) as caught:
+                    monitor.list_agents("w1")
+            self.assertEqual(str(caught.exception), expected)
+
+    def test_read_returns_only_a_boolean(self):
+        with self._stub("sys.stdout.write({!r})\n".format(DEVIN_PICKER)):
+            self.assertIs(monitor.read_candidate("w1:p2"), True)
+        with self._stub("sys.exit(1)\n"):
+            self.assertIsNone(monitor.read_candidate("w1:p2"))
+        with self._stub("time.sleep(30)\n"), patch.object(monitor, "READ_TIMEOUT", 0.3):
+            self.assertIsNone(monitor.read_candidate("w1:p2"))
+
+    def test_notification_uses_positional_title_without_body(self):
+        log = Path(self.tempdir.name) / "argv.json"
+        with self._stub("open({!r}, 'w').write(json.dumps(sys.argv[1:]))\n".format(str(log))):
+            self.assertTrue(monitor.notify(monitor.WAITING, "w1:p2", "cursor"))
+        self.assertEqual(json.loads(log.read_text()),
+                         ["notification", "show", "入力待ち(Herdr) w1:p2 cursor"])
+
+    def test_run_loop_focuses_only_on_selection_and_never_sends_input(self):
+        calls = []
+
+        def fake(args, timeout, limit, label):
+            calls.append(tuple(args[:2]))
+            if args[:2] == ["agent", "list"]:
+                body = {"result": {"agents": [agent_entry("w1:p2", agent="cursor", status="blocked")]}}
+                return 0, json.dumps(body).encode(), b""
+            return 0, b"{}", b""
+
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, b"1\nx\n")
+        os.close(write_fd)
+        with os.fdopen(read_fd) as inp, patch.object(monitor, "_herdr", side_effect=fake), \
+                patch.object(monitor, "MIN_INTERVAL", 0.01):
+            out = io.StringIO()
+            monitor.run("w1", interval=0.01, notify_enabled=True, inp=inp, out=out)
+        self.assertEqual(calls.count(("notification", "show")), 1)
+        self.assertIn(("agent", "focus"), calls)
+        self.assertTrue(set(calls) <= {("agent", "list"), ("notification", "show"), ("agent", "focus")})
+        self.assertIn("入力待ち(Herdr)", out.getvalue())
+        self.assertIn("フォーカス: w1:p2", out.getvalue())
+
+    def test_run_rejects_bad_numbers_and_intervals_safely(self):
+        def fake(args, timeout, limit, label):
+            calls.append(tuple(args[:2]))
+            body = {"result": {"agents": [agent_entry("w1:p2", agent="cursor", status="blocked")]}}
+            return 0, json.dumps(body).encode(), b""
+
+        calls = []
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, "0\n9\n{}\n²\n-1\n\x1b[200~x\x1b[201~\n".format("9" * 400).encode())
+        os.close(write_fd)
+        with os.fdopen(read_fd) as inp, patch.object(monitor, "_herdr", side_effect=fake), \
+                patch.object(monitor, "MIN_INTERVAL", 0.01):
+            out = io.StringIO()
+            monitor.run("w1", interval=0.01, inp=inp, out=out)
+        self.assertNotIn(("agent", "focus"), calls)
+        self.assertNotIn(("notification", "show"), calls)  # notify stays off by default
+        self.assertEqual(out.getvalue().count("番号が範囲外"), 2)
+        self.assertEqual(out.getvalue().count("不明な入力"), 3)
+        for bad in ("nan", "inf", "-inf", "0.5", "x"):
+            with self.assertRaises(ValueError):
+                monitor.valid_interval(bad)
+            with patch.object(sys, "argv", ["router.py", "watch", "--once", "--interval", bad]), \
+                    patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                router.main()
+
+
+class WatchLaunchTests(unittest.TestCase):
+    def test_open_watch_splits_beside_source_pinned_to_workspace(self):
+        source = {"pane_id": "w1:p1", "workspace_id": "w1", "cwd": "/elsewhere"}
+        with patch.object(router, "herdr", return_value={"plugin_pane": {"pane": {"pane_id": "w1:p7"}}}) as host:
+            result = router.open_watch(source)
+        args = host.call_args.args
+        self.assertEqual(result, {"watch": "w1:p7", "workspace": "w1"})
+        for pair in (("--entrypoint", "watch"), ("--placement", "split"), ("--target-pane", "w1:p1"),
+                     ("--env", "ROUTER_WATCH_WORKSPACE=w1")):
+            self.assertIn(pair[1], args[args.index(pair[0]) + 1:])
+        self.assertNotIn("--cwd", args)
+        with self.assertRaises(router.RouterError):
+            router.open_watch({"pane_id": "w1:p1", "workspace_id": "w1\x1b]0;x"})
+
+    def test_home_menu_watch_opens_pane_and_ends_overlay(self):
+        feed = iter(["w"])
+        with patch.object(router.sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", lambda *a, **k: next(feed)), \
+                patch.object(router, "open_watch", return_value={"watch": "w1:p7", "workspace": "w1"}) as opened, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            result = router.interactive(type("A", (), {"config": None})())
+        self.assertEqual(result["watch"], "w1:p7")
+        opened.assert_called_once_with()
+
+    def test_watch_once_prints_categories_without_screen_text(self):
+        panes = {"w1:p2": {"agent": "cursor", "status": "blocked", "seq": 3},
+                 "w1:p3": {"agent": "codex", "status": "working", "seq": 1}}
+        argv = ["router.py", "watch", "--workspace", "w1", "--once"]
+        with patch.object(monitor, "list_agents", return_value=panes), patch.object(sys, "argv", argv), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(router.main(), 0)
+        self.assertEqual(json.loads(out.getvalue()),
+                         [{"pane_id": "w1:p2", "agent": "cursor", "category": monitor.WAITING}])
+        with patch.object(sys, "argv", ["router.py", "watch", "--workspace", "bad id", "--once"]), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(router.main(), 1)
+
+    def test_manifest_declares_watch_action_and_split_pane(self):
+        text = (ROOT / "herdr-plugin.toml").read_text()
+        self.assertIn('command = ["python3", "scripts/router.py", "open-watch"]', text)
+        self.assertIn('id = "watch"\ntitle = "Agent Router Watch"\nplacement = "split"', text)
 
 
 class MenuRenderTests(unittest.TestCase):

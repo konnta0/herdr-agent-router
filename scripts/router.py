@@ -13,6 +13,7 @@ import time
 import unicodedata
 import uuid
 
+import monitor
 import quota
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -280,6 +281,28 @@ def open_input():
           "--entrypoint", "input",
           "--env", "ROUTER_SOURCE_PANE=" + pane["pane_id"],
           "--env", "ROUTER_SOURCE_CWD=" + cwd, "--focus")
+
+
+def open_watch(pane=None):
+    """Open the watch pane split beside the source pane, pinned to its
+    workspace. The watch process runs from the plugin root (its scripts are
+    relative), so no --cwd is passed; only the workspace ID is handed over."""
+    pane = pane or source_pane()
+    workspace = monitor.safe_token(pane.get("workspace_id"))
+    if workspace is None:
+        raise RouterError("Source pane has no workspace ID")
+    result = herdr("plugin", "pane", "open", "--plugin", PLUGIN_ID, "--entrypoint", "watch",
+                   "--placement", "split", "--target-pane", pane["pane_id"], "--direction", "right",
+                   "--env", "ROUTER_WATCH_WORKSPACE=" + workspace, "--focus")
+    opened = result.get("plugin_pane", {}).get("pane", {}).get("pane_id")
+    return {"watch": opened, "workspace": workspace}
+
+
+def watch_workspace(explicit=None):
+    workspace = explicit or os.environ.get("ROUTER_WATCH_WORKSPACE") or source_pane().get("workspace_id")
+    if monitor.safe_token(workspace) is None:
+        raise RouterError("Invalid or missing workspace ID")
+    return workspace
 
 
 def _quota_line(agent, state):
@@ -554,7 +577,7 @@ def interactive(args):
     print("Local Agent Router — Ctrl+C cancels\n")
     while True:
         try:
-            choice = input("[t]ask route  [q]uota  [s]ettings  [k]eybinding  [x]exit > ").strip().lower()
+            choice = input("[t]ask route  [w]atch  [q]uota  [s]ettings  [k]eybinding  [x]exit > ").strip().lower()
         except EOFError:
             return {"exit": "eof"}
         if choice in ("x", "exit", ""):
@@ -570,6 +593,8 @@ def interactive(args):
                     raise RouterError("Unknown agent: " + agent)
                 prompt = input("Task: ")
                 validate_prompt(prompt)
+            elif choice in ("w", "watch"):
+                return open_watch()
             elif choice in ("q", "quota"):
                 quota_view(args)
                 continue
@@ -634,6 +659,13 @@ def quota_status(args):
     return {"agents": reports, "cacheFile": str(quota.cache_path(args.cache_file))}
 
 
+def _interval(value):
+    try:
+        return monitor.valid_interval(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
@@ -646,6 +678,13 @@ def main():
     keys_sub.add_argument("--yes", action="store_true", help="Install without the confirmation prompt")
     settings_sub = subs.add_parser("settings", help="Edit the user config (interactive)")
     settings_sub.add_argument("--config", help="Explicit JSON config path")
+    subs.add_parser("open-watch", help="Open the approval-wait watch pane beside the source pane")
+    watch_sub = subs.add_parser("watch", help="Watch one workspace for agents waiting for input")
+    watch_sub.add_argument("--workspace", help="Workspace ID (otherwise the source pane's workspace)")
+    watch_sub.add_argument("--interval", type=_interval, default=monitor.DEFAULT_INTERVAL,
+                           help="Seconds between polls (finite, minimum 1)")
+    watch_sub.add_argument("--notify", action="store_true", help="Title-only Herdr notification on new waits")
+    watch_sub.add_argument("--once", action="store_true", help="Poll once and print JSON")
     for command in ("run", "interactive"):
         sub = subs.add_parser(command)
         sub.add_argument("--config", help="Explicit JSON config path")
@@ -669,6 +708,16 @@ def main():
             if not sys.stdin.isatty():
                 raise RouterError("settings requires a terminal")
             settings_menu(args)
+        elif args.command == "open-watch":
+            print(json.dumps(open_watch(), ensure_ascii=False))
+        elif args.command == "watch":
+            workspace = watch_workspace(args.workspace)
+            if args.once:
+                print(json.dumps(monitor.snapshot(workspace), ensure_ascii=False))
+            elif not sys.stdin.isatty():
+                raise RouterError("watch requires a terminal (use --once for JSON)")
+            else:
+                monitor.run(workspace, args.interval, args.notify)
         elif args.command == "interactive":
             print(json.dumps(interactive(args), ensure_ascii=False))
         else:
@@ -678,9 +727,12 @@ def main():
             if task is None and len(words) > 1 and words[0] in TASKS:
                 task, words = words[0], words[1:]
             print(json.dumps(run_task(args, task or "general", " ".join(words), args.agent), ensure_ascii=False))
+    except monitor.WatchError as exc:
+        print("Router: watch failed ({})".format(exc), file=sys.stderr)
+        return 1
     except (RouterError, KeyError) as exc:
         print("Router: " + str(exc), file=sys.stderr)
-        if args.command == "interactive":
+        if args.command == "interactive" or (args.command == "watch" and sys.stdin.isatty()):
             try:
                 input("Press Enter to close. Inspect any reported agent pane before retrying.")
             except (EOFError, KeyboardInterrupt):
