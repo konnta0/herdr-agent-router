@@ -40,8 +40,10 @@ READ_MAX_BYTES = 64 * 1024
 READ_LINES = 12
 READ_EVERY_SECONDS = 4.0
 MAX_READS_PER_CYCLE = 4
-MAX_ROWS = 20
+PAGE_SIZE = 20
 ACTION_TIMEOUT = 10
+
+NOTIFY_REASONS = ("shown", "disabled", "rate_limited", "no_foreground_client", "busy")
 
 _TOKEN = re.compile(r"[A-Za-z0-9:._-]{1,64}")
 _ROW_NUMBER = re.compile(r"[0-9]{1,3}")
@@ -223,10 +225,19 @@ class WatchState:
         return events
 
     def rows(self):
+        """Every listed pane, sorted; the interactive UI pages over this."""
         order = {WAITING: 0, CANDIDATE: 1, UNKNOWN: 2, UNDETECTABLE: 3}
         listed = [(pane_id, entry) for pane_id, entry in self.entries.items() if entry["category"]]
         listed.sort(key=lambda item: (order[item[1]["category"]], item[1]["since"], item[0]))
-        return listed[:MAX_ROWS]
+        return listed
+
+
+def page_window(rows, page, size=PAGE_SIZE):
+    """(rows of the page, clamped page, page count). The page is clamped into
+    range, so a shrinking list can never leave the UI on a dead page."""
+    pages = max(1, (len(rows) + size - 1) // size)
+    page = min(max(page, 0), pages - 1)
+    return rows[page * size:(page + 1) * size], page, pages
 
 
 def observe(workspace, state, now, read=read_candidate, max_reads=MAX_READS_PER_CYCLE):
@@ -268,14 +279,43 @@ def observe(workspace, state, now, read=read_candidate, max_reads=MAX_READS_PER_
     return panes, None
 
 
+def classify_notification(payload):
+    """Strictly validate Herdr's notification.show result. Returns
+    ("shown", "shown") only when Herdr reports it was shown, ("suppressed",
+    reason) when Herdr reports it was not, and ("failed", "invalid response")
+    for anything else. shown must be a real bool and consistent with reason;
+    an "error" member alongside a success-looking result contradicts it, so
+    the payload is invalid. "shown" only means Herdr accepted the toast, not
+    OS delivery."""
+    if not isinstance(payload, dict) or payload.get("error") is not None:
+        return ("failed", "invalid response")
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return ("failed", "invalid response")
+    shown, reason = result.get("shown"), result.get("reason")
+    if (result.get("type") != "notification_show" or type(shown) is not bool
+            or reason not in NOTIFY_REASONS or shown != (reason == "shown")):
+        return ("failed", "invalid response")
+    return ("shown", reason) if shown else ("suppressed", reason)
+
+
 def notify(category, pane_id, agent):
-    """Title-only notification: category, pane ID, agent kind. No body."""
+    """Title-only notification: category, pane ID, agent kind. No body.
+    Returns (outcome, detail) with outcome in shown/suppressed/failed; detail
+    is always a fixed classification (a schema reason or a safe error label),
+    never remote text."""
     title = "{} {} {}".format(category, pane_id, agent)
     try:
-        code, _, _ = _herdr(["notification", "show", title], ACTION_TIMEOUT, 64 * 1024, "notification")
-    except WatchError:
-        return False
-    return code == 0
+        code, stdout, stderr = _herdr(["notification", "show", title], ACTION_TIMEOUT, 64 * 1024, "notification")
+    except WatchError as exc:
+        return ("failed", str(exc))
+    if code != 0:
+        return ("failed", _error_code(stdout, stderr) or "exit {}".format(code))
+    try:
+        payload = json.loads(stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return ("failed", "invalid response")
+    return classify_notification(payload)
 
 
 def focus(pane_id):
@@ -284,16 +324,22 @@ def focus(pane_id):
         raise WatchError(_error_code(stdout, stderr) or "exit {}".format(code))
 
 
-def render(state, workspace, notify_enabled, message, out):
+def render(state, workspace, notify_enabled, message, out, page=0):
+    """Draw the page and return (page rows, clamped page). Row numbers always
+    refer to the visible page, never to the full list."""
     lines = ["\033[H\033[2J承認待ちモニター  workspace {}  通知 {}".format(
         workspace, "ON" if notify_enabled else "OFF")]
     if state.banner:
         lines.append(state.banner)
     rows = state.rows()
+    visible, page, pages = page_window(rows, page)
+    if rows:
+        lines.append("全{}件  表示 {}-{}  ページ {}/{}".format(
+            len(rows), page * PAGE_SIZE + 1, page * PAGE_SIZE + len(visible), page + 1, pages))
     lines.append("")
     if not rows:
         lines.append("  待ち・不明なし（working/idle/done のみ）")
-    for index, (pane_id, entry) in enumerate(rows, 1):
+    for index, (pane_id, entry) in enumerate(visible, 1):
         elapsed = int(time.time() - entry["since"])
         lines.append("  [{}] {:16} {:8} {} {}s".format(index, entry["category"], pane_id,
                                                       entry["agent"], elapsed))
@@ -303,10 +349,10 @@ def render(state, workspace, notify_enabled, message, out):
     lines.append("")
     if message:
         lines.append(message)
-    lines.append("番号=そのペインへ移動  r=再取得  n=通知切替  x=終了 > ")
+    lines.append("番号=そのペインへ移動  </> or prev/next=ページ  r=再取得  n=通知切替  x=終了 > ")
     out.write("\n".join(lines))
     out.flush()
-    return rows
+    return visible, page
 
 
 def snapshot(workspace):
@@ -332,15 +378,26 @@ def run(workspace, interval=DEFAULT_INTERVAL, notify_enabled=False, inp=None, ou
     interval = valid_interval(interval)
     state = WatchState()
     message = None
+    page = 0
     while True:
         now = time.time()
         panes, error = observe(workspace, state, now)
         events = state.step(panes, now, error)
         if notify_enabled:
+            # Every new episode is notified, whether or not its row is on the
+            # visible page.
             for kind, pane_id, agent, category in events:
-                if kind == "new":
-                    notify(category, pane_id, agent)
-        rows = render(state, workspace, notify_enabled, message, out)
+                if kind != "new":
+                    continue
+                outcome, detail = notify(category, pane_id, agent)
+                if outcome == "shown":
+                    label = "通知表示済み(Herdr)"
+                else:
+                    label = "{}:{}".format({"suppressed": "通知抑制", "failed": "通知失敗"}[outcome],
+                                           detail)
+                state.log.append("{} {} {} {}".format(
+                    time.strftime("%H:%M:%S", time.localtime(now)), label, pane_id, agent))
+        rows, page = render(state, workspace, notify_enabled, message, out, page)
         message = None
         ready, _, _ = select.select([inp], [], [], interval)
         if not ready:
@@ -354,6 +411,10 @@ def run(workspace, interval=DEFAULT_INTERVAL, notify_enabled=False, inp=None, ou
             return
         if command == "n":
             notify_enabled = not notify_enabled
+        elif command in (">", "next"):
+            page += 1
+        elif command in ("<", "prev"):
+            page = max(0, page - 1)
         elif _ROW_NUMBER.fullmatch(command):
             if not 1 <= int(command) <= len(rows):
                 message = "番号が範囲外"

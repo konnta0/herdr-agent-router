@@ -1116,6 +1116,43 @@ def agent_entry(pane_id, agent="devin", status="idle", seq=1, workspace="w1"):
             "state_change_seq": seq, "workspace_id": workspace}
 
 
+def notification_response(shown, reason):
+    return json.dumps({"result": {"type": "notification_show", "shown": shown,
+                                  "reason": reason}, "id": "cli:test"}).encode()
+
+
+def run_watch(inp_text, agents, notify_enabled=False, notify_outcome=None):
+    """Drive monitor.run with a fake herdr serving the given agent entries.
+    Returns (output text, focus calls, notify outcomes seen in the UI)."""
+    calls = []
+
+    def fake(args, timeout, limit, label):
+        calls.append(tuple(args[:2]) + tuple(args[2:3]))
+        if args[:2] == ["agent", "list"]:
+            entries = agents() if callable(agents) else agents
+            return 0, json.dumps({"result": {"agents": entries}}).encode(), b""
+        if args[:2] == ["notification", "show"]:
+            if notify_outcome is not None:
+                return notify_outcome
+            return 0, notification_response(True, "shown"), b""
+        return 0, b"{}", b""
+
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, inp_text.encode())
+    os.close(write_fd)
+    with os.fdopen(read_fd) as inp, patch.object(monitor, "_herdr", side_effect=fake), \
+            patch.object(monitor, "MIN_INTERVAL", 0.01):
+        out = io.StringIO()
+        monitor.run("w1", interval=0.01, notify_enabled=notify_enabled, inp=inp, out=out)
+    focus_calls = [c[2] for c in calls if len(c) > 2 and c[:2] == ("agent", "focus")]
+    return out.getvalue(), focus_calls, calls
+
+
+def blocked_entries(count, workspace="w1"):
+    return [agent_entry("{}:p{:02d}".format(workspace, i), agent="cursor", status="blocked")
+            for i in range(1, count + 1)]
+
+
 class MonitorDetectionTests(unittest.TestCase):
     def test_real_devin_picker_is_a_candidate(self):
         self.assertTrue(monitor.devin_candidate(DEVIN_PICKER))
@@ -1287,8 +1324,11 @@ class MonitorHerdrIOTests(unittest.TestCase):
 
     def test_notification_uses_positional_title_without_body(self):
         log = Path(self.tempdir.name) / "argv.json"
-        with self._stub("open({!r}, 'w').write(json.dumps(sys.argv[1:]))\n".format(str(log))):
-            self.assertTrue(monitor.notify(monitor.WAITING, "w1:p2", "cursor"))
+        body = ("open({!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                "print(json.dumps({{'result': {{'type': 'notification_show', 'shown': True, "
+                "'reason': 'shown'}}}}))\n").format(str(log))
+        with self._stub(body):
+            self.assertEqual(monitor.notify(monitor.WAITING, "w1:p2", "cursor"), ("shown", "shown"))
         self.assertEqual(json.loads(log.read_text()),
                          ["notification", "show", "入力待ち(Herdr) w1:p2 cursor"])
 
@@ -1300,6 +1340,8 @@ class MonitorHerdrIOTests(unittest.TestCase):
             if args[:2] == ["agent", "list"]:
                 body = {"result": {"agents": [agent_entry("w1:p2", agent="cursor", status="blocked")]}}
                 return 0, json.dumps(body).encode(), b""
+            if args[:2] == ["notification", "show"]:
+                return 0, notification_response(True, "shown"), b""
             return 0, b"{}", b""
 
         read_fd, write_fd = os.pipe()
@@ -1339,6 +1381,181 @@ class MonitorHerdrIOTests(unittest.TestCase):
             with patch.object(sys, "argv", ["router.py", "watch", "--once", "--interval", bad]), \
                     patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
                 router.main()
+
+
+class MonitorPaginationTests(unittest.TestCase):
+    def test_snapshot_json_returns_every_row_past_one_page(self):
+        for count in (0, 20, 21, 45):
+            entries = blocked_entries(count)
+            with patch.object(monitor, "list_agents",
+                              return_value={a["pane_id"]: {"agent": a["agent"],
+                                                           "status": a["agent_status"],
+                                                           "seq": a["state_change_seq"]}
+                                            for a in entries}):
+                result = monitor.snapshot("w1")
+            self.assertEqual(len(result), count)
+            self.assertTrue(all(row["category"] == monitor.WAITING for row in result))
+
+    def test_page_window_boundaries_and_clamping(self):
+        rows = [("w1:p{:02d}".format(i), {"category": monitor.WAITING, "since": 1, "agent": "cursor"})
+                for i in range(1, 46)]
+        for total, pages in ((20, 1), (21, 2), (45, 3)):
+            visible, page, count = monitor.page_window(rows[:total], 0)
+            self.assertEqual((len(visible), page, count), (min(total, 20), 0, pages))
+        visible, page, count = monitor.page_window(rows, 1)
+        self.assertEqual((len(visible), page, count), (20, 1, 3))
+        visible, page, count = monitor.page_window(rows, 2)
+        self.assertEqual((len(visible), page, count), (5, 2, 3))
+        # Past the end or negative: clamped into range, never a dead page.
+        self.assertEqual(monitor.page_window(rows, 3)[1:], (2, 3))
+        self.assertEqual(monitor.page_window(rows, -1)[1:], (0, 3))
+        self.assertEqual(monitor.page_window([], 4)[1:], (0, 1))
+
+    def test_render_shows_total_range_and_page(self):
+        state = monitor.WatchState()
+        panes = {"w1:p{:02d}".format(i): {"agent": "cursor", "status": "blocked", "seq": 1,
+                                          "category": monitor.WAITING} for i in range(1, 46)}
+        state.step(panes, 1)
+        out = io.StringIO()
+        visible, page = monitor.render(state, "w1", False, None, out, page=0)
+        text = out.getvalue()
+        self.assertIn("全45件", text)
+        self.assertIn("表示 1-20", text)
+        self.assertIn("ページ 1/3", text)
+        self.assertEqual(len(visible), 20)
+        self.assertIn("[20]", text)
+        self.assertNotIn("[21]", text)
+        out = io.StringIO()
+        visible, page = monitor.render(state, "w1", False, None, out, page=2)
+        self.assertIn("表示 41-45", out.getvalue())
+        self.assertIn("ページ 3/3", out.getvalue())
+        self.assertEqual(len(visible), 5)
+        # Numbers restart at 1 within the visible page.
+        row41 = next(line for line in out.getvalue().splitlines() if "w1:p41" in line)
+        self.assertTrue(row41.startswith("  [1] "), row41)
+        # Empty state: no pagination header, just the idle line.
+        empty = monitor.WatchState()
+        out = io.StringIO()
+        monitor.render(empty, "w1", False, None, out)
+        self.assertIn("待ち・不明なし", out.getvalue())
+        self.assertNotIn("件  表示", out.getvalue())  # no pagination header without rows
+
+    def test_run_second_page_numbers_focus_their_own_rows(self):
+        out, focus_calls, _ = run_watch(">\n1\nx\n", blocked_entries(21))
+        self.assertIn("ページ 2/2", out)
+        self.assertIn("表示 21-21", out)
+        self.assertEqual(focus_calls, ["w1:p21"])
+        self.assertIn("フォーカス: w1:p21", out)
+
+    def test_run_prev_and_next_aliases_move_pages(self):
+        out, focus_calls, _ = run_watch("next\n<\n1\nx\n", blocked_entries(45))
+        self.assertIn("ページ 2/3", out)
+        self.assertIn("prev", out)  # key legend mentions the aliases
+        # After next then < we are back on page 1, whose first row is w1:p01.
+        self.assertEqual(focus_calls, ["w1:p01"])
+        out, _, _ = run_watch("prev\nx\n", blocked_entries(45))
+        self.assertIn("ページ 1/3", out)
+        self.assertNotIn("ページ 2/3", out)
+
+    def test_run_page_is_clamped_when_rows_shrink(self):
+        calls = {"n": 0}
+
+        def agents():
+            calls["n"] += 1
+            return blocked_entries(45 if calls["n"] <= 2 else 3)
+
+        out, _, _ = run_watch(">\n\nx\n", agents)
+        self.assertIn("ページ 2/3", out)  # reached page 2 while 45 rows existed
+        self.assertIn("全3件", out)
+        # After the shrink the UI is corrected back to a valid page.
+        tail = out[out.rindex("全3件"):]
+        self.assertIn("ページ 1/1", tail)
+        self.assertNotIn("ページ 2/", tail)
+
+    def test_notifications_cover_rows_beyond_the_visible_page(self):
+        with patch.object(monitor, "notify", return_value=("shown", "shown")) as mocked:
+            out, _, _ = run_watch("x\n", blocked_entries(25), notify_enabled=True)
+        # Notification is driven by episode events, not by the 20-row page.
+        self.assertEqual(mocked.call_count, 25)
+        panes = {call.args[1] for call in mocked.call_args_list}
+        self.assertEqual(len(panes), 25)
+        # The UI log is bounded, but the classification lines are shown.
+        self.assertIn("通知表示済み(Herdr)", out)
+
+
+class MonitorNotifyClassificationTests(unittest.TestCase):
+    def test_valid_responses_are_shown_or_suppressed(self):
+        payload = {"result": {"type": "notification_show", "shown": True, "reason": "shown"}}
+        self.assertEqual(monitor.classify_notification(payload), ("shown", "shown"))
+        payload["result"]["extra"] = "forward compatible"
+        self.assertEqual(monitor.classify_notification(payload), ("shown", "shown"))
+        for reason in ("disabled", "rate_limited", "no_foreground_client", "busy"):
+            payload = {"result": {"type": "notification_show", "shown": False, "reason": reason},
+                       "id": "x"}
+            self.assertEqual(monitor.classify_notification(payload), ("suppressed", reason))
+
+    def test_invalid_shapes_and_inconsistencies_are_never_success(self):
+        valid = {"type": "notification_show", "shown": True, "reason": "shown"}
+        bad = [
+            None, {}, [], {"result": None}, {"result": {}}, {"result": "x"},
+            {"error": {"code": "bad_request", "message": "SECRET"}},  # error only
+            {"error": {"code": "bad_request"}, "result": None},
+            {"result": {"type": "notification_show"}},  # missing shown/reason
+            {"result": {"type": "other", "shown": True, "reason": "shown"}},
+            {"result": {"type": "notification_show", "shown": 1, "reason": "shown"}},
+            {"result": {"type": "notification_show", "shown": "true", "reason": "shown"}},
+            {"result": {"type": "notification_show", "shown": True, "reason": "delivered"}},
+            # Inconsistent shown/reason pairs:
+            {"result": {"type": "notification_show", "shown": True, "reason": "disabled"}},
+            {"result": {"type": "notification_show", "shown": False, "reason": "shown"}},
+            {"result": {"type": "notification_show", "shown": True, "reason": "rate_limited"}},
+            # I2-R1: an error member contradicting a success-looking result.
+            {"error": {"code": "bad_request", "message": "SECRET"}, "result": dict(valid)},
+            {"error": {"code": "bad_request", "message": "SECRET"},
+             "result": {"type": "notification_show", "shown": False, "reason": "busy"}},
+        ]
+        for payload in bad:
+            outcome, detail = monitor.classify_notification(payload)
+            self.assertEqual((outcome, detail), ("failed", "invalid response"), payload)
+            self.assertNotIn("SECRET", detail)
+            self.assertNotIn("bad_request", detail)  # fixed classification only
+
+    def test_notify_transport_and_shape_errors_are_fixed_classifications(self):
+        def outcome(result):
+            with patch.object(monitor, "_herdr", return_value=result):
+                return monitor.notify(monitor.WAITING, "w1:p1", "cursor")
+
+        self.assertEqual(outcome((0, notification_response(True, "shown"), b"")), ("shown", "shown"))
+        self.assertEqual(outcome((0, notification_response(False, "busy"), b"")), ("suppressed", "busy"))
+        self.assertEqual(outcome((0, b"not json", b"")), ("failed", "invalid response"))
+        self.assertEqual(outcome((0, b"{}", b"")), ("failed", "invalid response"))
+        error = json.dumps({"error": {"code": "server_error", "message": "SECRET detail"}}).encode()
+        self.assertEqual(outcome((1, b"", error)), ("failed", "server_error"))
+        self.assertEqual(outcome((2, b"", b"")), ("failed", "exit 2"))
+        with patch.object(monitor, "_herdr", side_effect=monitor.WatchError("timeout")):
+            self.assertEqual(monitor.notify(monitor.WAITING, "w1:p1", "cursor"), ("failed", "timeout"))
+        # No remote text ever leaks into the detail.
+        outcome_, detail = outcome((0, json.dumps({"result": "SECRET"}).encode(), b""))
+        self.assertNotIn("SECRET", detail)
+        self.assertNotIn("SECRET", str(outcome((1, b"", b"SECRET raw stderr"))))
+
+    def test_ui_displays_shown_suppressed_and_failed_classifications(self):
+        agents = blocked_entries(1)
+        out, _, _ = run_watch("x\n", agents, notify_enabled=True)
+        self.assertIn("通知表示済み(Herdr) w1:p01", out)
+        out, _, _ = run_watch("x\n", agents, notify_enabled=True,
+                              notify_outcome=(0, notification_response(False, "disabled"), b""))
+        self.assertIn("通知抑制:disabled w1:p01", out)
+        out, _, _ = run_watch("x\n", agents, notify_enabled=True,
+                              notify_outcome=(0, b"garbage", b""))
+        self.assertIn("通知失敗:invalid response w1:p01", out)
+
+    def test_episode_dedup_is_kept_with_classification(self):
+        # The second poll of the same episode must not notify again, whatever
+        # the first outcome was.
+        with patch.object(monitor, "notify", return_value=("suppressed", "rate_limited")) as mocked:
+            run_watch("\n\nx\n", blocked_entries(1), notify_enabled=True)
+        self.assertEqual(mocked.call_count, 1)
 
 
 class WatchLaunchTests(unittest.TestCase):
