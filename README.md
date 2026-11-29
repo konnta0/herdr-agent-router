@@ -1,42 +1,63 @@
 # Herdr Local Agent Router
 
-タスク種別に応じて Cursor CLI / Codex CLI を選び、Herdr の通常ペインに対話モードで起動する独立プラグインです。実行と承認、追加入力、セッション管理は Herdr と各 CLI に任せます。
+An independent Herdr plugin that picks Cursor CLI or Codex CLI by task type and launches it in interactive mode in a regular Herdr pane. Execution, approvals, follow-up input, and session management are left to Herdr and each CLI.
 
-外部の分類 API、worktree 作成、自動引き継ぎは使用しません。Phase 2 として、任意導入の利用枠（quota）連携で枯渇エージェントの自動除外に対応しています。既定は無効で、未導入なら従来どおりタスク種別の優先順位だけで選びます。
+No external classification API, no worktree creation, no automatic handoff. An optional quota integration can automatically exclude exhausted agents. It is disabled by default; without it, selection follows only the per-task-type priorities.
 
-## 必要環境
+## Requirements
 
-- macOS / Linux、Herdr 0.7.5 以降
-- Python 3.9 以降（標準ライブラリのみ）
-- 認証済みの Cursor CLI または Codex CLI。Herdr 0.7.5 の起動名である `cursor-agent` / `codex` が必要です（Cursor の `agent` 別名だけでは不足）。
-- CLI がプラグインと Herdr サーバー双方の PATH から見えること
-- （任意）利用枠連携を使う場合は quota-cli。導入方法は「利用枠（quota）連携」を参照
+- macOS / Linux, Herdr 0.7.5 or later
+- Python 3.9 or later (standard library only)
+- Git (used to fetch the repository at install time)
+- An authenticated Cursor CLI or Codex CLI. The launch names expected by Herdr 0.7.5, `cursor-agent` / `codex`, are required (Cursor's `agent` alias alone is not enough).
+- The CLIs must be visible on the PATH of both the plugin and the Herdr server
+- (Optional) quota-cli, if you want the quota integration. See "Quota integration"
 
-## Herdr から使う
+## Installation
 
-リポジトリを取得したディレクトリで登録します。
+Install from GitHub. `--ref` pins the version.
 
 ```sh
-herdr plugin link .
-herdr plugin action invoke local.agent-router.run
+herdr plugin install konnta0/herdr-agent-router --ref v0.1.0
 ```
 
-Herdr 内の入力用 overlay はホームメニューとして動作し、次を選択できます。
+If the repository is private, installation requires read access to the repository and Git HTTPS authentication for github.com (separate from GitHub CLI authentication, which does not configure Git's credential helper). If you are already authenticated with GitHub CLI, the following configures Git's credential helper:
 
-| キー | 機能 |
+```sh
+gh auth setup-git --hostname github.com
+```
+
+After installation, invoke the actions:
+
+```sh
+herdr plugin action invoke local.agent-router.run      # route a task
+herdr plugin action invoke local.agent-router.watch    # optional: approval-wait monitor
+```
+
+A keybinding (`prefix+alt+a` to launch) can be installed from the home menu's `k` key (see below).
+
+If you already registered `local.agent-router` with `herdr plugin link`, run `herdr plugin unlink local.agent-router` first and then install from GitHub. Unlinking does not remove the user config or state; they carry over.
+
+For future versions, install again with a different `--ref`. Installation alone does not change existing Herdr settings or quota-cli configuration. The quota integration is an optional add-on; standard routing works without it.
+
+## Using from Herdr
+
+`herdr plugin action invoke local.agent-router.run` (or the keybinding you installed) opens an input overlay that acts as a home menu:
+
+| Key | Function |
 | --- | --- |
-| `t` | タスク開始。種別、エージェント（auto / cursor / codex）、本文を入力して起動 |
-| `w` | 承認待ちモニターを右分割で開き、ホームを閉じる（後述） |
-| `q` | 利用枠の状態と選択候補の表示。`r` で手動再取得 |
-| `s` | 設定の編集・保存（後述） |
-| `k` | キーバインドの導入（後述） |
-| `x` / Enter | 終了 |
+| `t` | Start a task. Enter type, agent (auto / cursor / codex), and the task body, then launch |
+| `w` | Open the approval-wait monitor in a right split and close the home menu |
+| `q` | Show quota status and selection candidates. `r` refreshes manually |
+| `s` | Edit and save settings |
+| `k` | Install the keybinding |
+| `x` / Enter | Exit |
 
-本文は一行入力です。Herdr 0.7.5 は `agent start` の引数に改行・タブ等の制御文字を含められないため、制御文字を含む本文はペイン作成前にエラーで終了します。本文を各 CLI の初期プロンプト引数として渡し、右側の通常ペインに起動します。入力用 overlay は終了し、以降は CLI と直接対話できます。Ctrl+C で入力を取り消せます。
+The task body is a single line. Herdr 0.7.5 rejects control characters in `agent start` arguments, so a body containing control characters fails before any pane is created. The body is passed as each CLI's initial prompt argument, and the CLI starts in a regular pane on the right. The input overlay closes and you interact with the CLI directly afterwards. Ctrl+C cancels the input.
 
-初期プロンプトを `agent prompt` で後から入力する設計案は変更しています。Herdr 0.7.5 は Cursor の Workspace Trust 画面も入力可能と判定したためです。起動引数なら、CLI 自身が信頼確認・認証を処理してから本文を扱えます。ルーターは承認キーを送信しません。
+An earlier design passed the initial prompt later via `agent prompt`; it was abandoned because Herdr 0.7.5 also considers Cursor's Workspace Trust screen ready for input. As a launch argument, the CLI itself can handle trust confirmation and authentication before processing the body. The router never sends approval keys.
 
-キーバインドはメニューの `k`（または CLI の `python3 scripts/router.py setup-keys`）で導入できます。既存の `config.toml` に次のブロックを追加し、元ファイルを直接書き換えず候補ファイルへ `HERDR_CONFIG_PATH` を指定した `herdr config check` で検証します。TOML 不正・キー重複なら保存せず、成功時だけバックアップを取って原子的に置き換え、`herdr server reload-config` で有効化します（有効化だけ失敗した場合は保存済みの旨を表示します）。コメント行の文字列は既存バインドとして誤判定しません。導入中に元ファイルが変化した場合も競合として中断します。
+The keybinding can be installed from the menu's `k` (or `python3 scripts/router.py setup-keys` in a source checkout). It appends the following block to the existing `config.toml`; instead of rewriting the original file directly, it first validates a candidate file with `herdr config check` pointed at it via `HERDR_CONFIG_PATH`. If the TOML is invalid or the key conflicts, nothing is saved. Only on success does it back up the original, atomically replace it, and run `herdr server reload-config` (if only activation fails, it reports that the file was saved). Commented-out lines are not mistaken for existing bindings. If the original file changes during installation, the process aborts as a conflict.
 
 ```toml
 [[keys.command]]
@@ -46,83 +67,89 @@ command = "local.agent-router.run"
 description = "Route a task"
 ```
 
-手動で追加する場合は同じブロックを `config.toml` に書き、`herdr server reload-config` を実行してください。
+To add it manually, write the same block into `config.toml` and run `herdr server reload-config`.
 
-プラグインアクションは登録時のディレクトリで実行されます。ルーターは呼び出し元ペインの ID と foreground CWD（なければ pane CWD）を取得して保持し、新規ペインへ明示的に渡します。フォーカスの変化や `terminal.new_cwd` 設定に依存しません。
+Plugin actions run in the directory registered at install/link time. The router captures the calling pane's ID and its foreground CWD (falling back to the pane CWD) and passes them explicitly to the new pane. It does not depend on focus changes or the `terminal.new_cwd` setting.
 
-## 承認待ちモニター（任意）
+## Approval-wait monitor (optional)
 
-エージェントの起動先選択とは独立した、任意の監視画面です。ホームの `w`、またはプラグインアクション `local.agent-router.watch`（`herdr plugin action invoke local.agent-router.watch`）で、呼び出し元ペインの右に分割ペインとして開きます。監視対象は開いた時点の呼び出し元ペインが属する workspace に固定されます。監視は 2 秒ごとのポーリングで、ペインを閉じるか `x` で終了すると止まります（常駐プロセスはありません）。
+An optional watch view, independent from launch-target selection. Open it with the home menu's `w` or the plugin action `local.agent-router.watch` (`herdr plugin action invoke local.agent-router.watch`); it opens as a split pane to the right of the calling pane. The watched workspace is pinned to whichever workspace the calling pane belonged to when the monitor was opened. It polls every 2 seconds and stops when you close the pane or press `x` (no resident process).
 
-| 区分 | 意味 |
+The monitor UI currently uses Japanese labels; the categories below are described by their English meanings.
+
+| Category (English meaning) | What it means |
 | --- | --- |
-| 入力待ち(Herdr) | Herdr の構造化状態 `agent_status` が `blocked`。Herdr の入力待ち判定であり、承認待ちそのものとは断定しません |
-| 承認候補(非断定) | Devin のみの補助判定。Herdr が idle/unknown と報告していても、検知用の画面下部に Devin の許可選択 UI（Allow 行・Deny 行・最下部の「↑↓ select … confirm … esc cancel」）がそろっている場合 |
-| 不明 | 一覧や画面の取得に失敗した、または状態変化・期限切れ後に読み直せていない。直前の待ちは解除扱いにしません |
-| 検知不能 | Herdr が `unknown` を返し、補助判定もない |
+| Input wait (Herdr) | Herdr's structured `agent_status` is `blocked`. This is Herdr's input-wait verdict, not an assertion that an approval is pending |
+| Approval candidate (inferred) | Devin-only fallback. Herdr reports idle/unknown, but the bottom detection lines show Devin's permission picker (an Allow row, a Deny row, and the "↑↓ select … confirm … esc cancel" footer at the very bottom) |
+| Unknown | The list or screen could not be read, or a pane has not been re-read after a state change or expiry. A prior wait is not treated as cleared |
+| Undetectable | Herdr reports `unknown` and no fallback applies |
 
-- 一覧は 20 件ずつのページで表示し、総件数・表示範囲・ページ番号を示します。`>` / `next` と `<` / `prev` でページを移動でき、番号は表示中ページ内の行に対応します。対象が減ってページが無効になった場合は有効なページへ補正します。`--once` の JSON はページ分割せず全件を返します。
-- 一覧の番号を入力すると、そのペインへフォーカスを移します（`agent focus`）。それ以外にキーの送信・プロンプト投入・承認・Bypass は一切行いません。承認は各 CLI の画面で行ってください。
-- `n` で通知を切り替えます（既定 OFF。CLI は `--notify`）。新しい待ちの開始時に 1 回だけ、区分・ペイン ID・エージェント名だけのタイトルで `herdr notification show` を出します。本文や画面の文字列は含めません。同じ待ちの間は seq が変わっても再通知せず、解除後の新しい待ちは再通知します。通知は表示中のページに関係なく、新しい待ちすべてが対象です。
-- 通知の結果はレスポンスの `shown` / `reason` を厳密に検証し、固定の分類で画面に表示します。`通知表示済み(Herdr)` は Herdr が表示を受理したと報告したもので、OS への配送成功を保証するものではありません。`通知抑制:<理由>` は Herdr が表示しなかったと報告したもので、理由は `disabled`（通知が無効化されている）、`rate_limited`（頻度制限）、`no_foreground_client`（表示先の前面クライアントがない）、`busy`（表示先が応答できない）のいずれかです。`通知失敗:<理由>` は実行失敗・形の不正な応答・`shown` と `reason` の不整合・error を伴う応答など、成功とも抑制とも断定できない場合です。応答の生出力やエラーメッセージは表示しません。失敗しても自動再試行はしません。
-- 「消滅」は、完全に取得できた一覧からペインが消えた場合だけです。取得エラーや形式不正な一覧では消滅・解除にしません。
-- 画面の文字列は判定のためにメモリ上で照合した後すぐ破棄し、表示・通知・エラー・ファイルには残しません。資格情報やタスク本文も扱いません。Herdr から受け取るペイン ID 等は許可文字だけを表示し、制御文字を含むものは不正として扱います。
-- `herdr agent list` は 10 秒・4MB、画面読み取りは 5 秒・64KB が上限で、診断は固定の分類（timeout など）だけを表示します。
+- Rows are shown 20 per page with total count, visible range, and page number. `>` / `next` and `<` / `prev` move between pages; row numbers refer to the visible page. If the list shrinks and the page becomes invalid, it is corrected to a valid page. The `--once` JSON output is not paginated and returns every row.
+- Entering a row number moves focus to that pane (`agent focus`). Nothing else is ever sent: no keys, no prompts, no approvals, no Bypass. Approvals happen in each CLI's own screen.
+- `n` toggles notifications (default OFF; `--notify` on the CLI). When a new wait starts, it emits a single `herdr notification show` whose title contains only the category, pane ID, and agent kind — never the body or screen text. Within the same wait there is no re-notification even if the seq changes; a new wait after a clear notifies again. Notifications cover every new wait, not just the visible page.
+- The notification result is strictly validated from the response's `shown` / `reason` and shown as a fixed classification. "Notification shown (Herdr)" means Herdr reported accepting the toast; it does not guarantee OS delivery. "Suppressed" means Herdr reported not showing it, with reason `disabled` (notifications disabled), `rate_limited` (frequency limited), `no_foreground_client` (no foreground client to display in), or `busy` (display target unresponsive). "Failed" covers execution failure, malformed responses, inconsistent `shown`/`reason`, and responses carrying an error — cases neither success nor suppression can be asserted. Raw output and error messages are never displayed. There is no automatic retry on failure.
+- "Gone" is reported only when a complete list no longer contains the pane. Read errors or malformed lists never mark panes gone or cleared.
+- Screen text is matched in memory and discarded immediately; it is never kept in the display, notifications, errors, or files. Credentials and task bodies are never handled. Pane IDs and similar values received from Herdr are displayed only with allow-listed characters; anything containing control characters is rejected as malformed.
+- `herdr agent list` is capped at 10 seconds / 4MB, screen reads at 5 seconds / 64KB, and diagnostics are fixed classifications (such as `timeout`) only.
 
-```sh
-sh scripts/route.sh watch                     # 現在ペインの workspace を監視（端末が必要）
-sh scripts/route.sh watch --workspace wR --once   # 1 回だけ判定して JSON を出力
-```
-
-制約:
-
-- 重複通知の抑止は 1 つの監視プロセス内だけです。監視ペインを複数開くと、それぞれが通知します。
-- Herdr の判定ルールや画面表示に依存するため、見逃し・誤検知があり得ます。特に、同じ画面のまま次の承認要求へ進んだ場合や、2 秒の間隔より短い待ちは、新しい待ちとして検知・通知されないことがあります。
-- 承認候補は Devin の現行 UI 表示に合わせた限定判定です。表示が変わると検知できなくなります。Cursor / Codex は Herdr の構造化状態だけを使います。
-
-## コマンドで使う
+From a source checkout, the monitor can also run as a plain CLI:
 
 ```sh
-sh scripts/route.sh run implement "認証APIを実装"
-sh scripts/route.sh run review "この変更をレビュー"
-sh scripts/route.sh run --agent codex "DB設計を調査"
-sh scripts/route.sh run --task investigation "不具合の原因を調査"
-sh scripts/route.sh run --dry-run review "選択結果だけ確認"
-sh scripts/route.sh quota            # 利用枠状態を表示
-sh scripts/route.sh quota --refresh  # キャッシュを無視して再取得
+sh scripts/route.sh watch                          # watch the current pane's workspace (needs a terminal)
+sh scripts/route.sh watch --workspace wR --once    # judge once and print JSON
 ```
 
-Herdr 外から実行するときは `--source-pane w1:p1` を指定できます。未指定なら Herdr が返す現在ペインを一度取得します。`--cwd /absolute/path` で作業ディレクトリを指定できます。`--dry-run` は Herdr に接続せず、CLI の存在とポリシー（有効なら利用枠状態も）のみ確認します。本文が `-` で始まる場合は `--` を前置してください。
+Limitations:
 
-`--task` を明示した場合、本文先頭の単語がタスク種別名でもタスクとして再解釈しません。`--task` なしで先頭がタスク種別名なら、それを種別として解釈します。
+- Duplicate-notification suppression is per monitor process. Opening several watch panes means each one notifies.
+- Detection depends on Herdr's rules and screen rendering, so misses and false positives are possible. In particular, if the screen stays unchanged while the agent moves on to its next approval request, or a wait is shorter than the 2-second interval, it may not be detected or notified as a new wait.
+- The approval candidate is a narrow match against Devin's current UI. If the rendering changes, detection stops working. Cursor / Codex use only Herdr's structured state.
 
-## 選択と設定
+## CLI usage
 
-| 種別 | 第一候補 | 第二候補 |
+The `sh scripts/route.sh …` and `python3 scripts/router.py …` examples in this README are written for execution inside a source checkout (a `git clone`d directory). When using only the GitHub installation, the action invocations and home menu cover the same features.
+
+```sh
+sh scripts/route.sh run implement "implement the auth API"
+sh scripts/route.sh run review "review this change"
+sh scripts/route.sh run --agent codex "investigate the DB design"
+sh scripts/route.sh run --task investigation "investigate the root cause"
+sh scripts/route.sh run --dry-run review "show the selection only"
+sh scripts/route.sh quota            # show quota status
+sh scripts/route.sh quota --refresh  # bypass the cache and re-fetch
+```
+
+When running outside Herdr, pass `--source-pane w1:p1`; otherwise the current pane reported by Herdr is fetched once. `--cwd /absolute/path` sets the working directory. `--dry-run` does not contact Herdr and only checks CLI presence and policy (plus quota state, if enabled). If the body starts with `-`, precede it with `--`.
+
+When `--task` is given explicitly, a leading task-type word in the body is not reinterpreted as the task type. Without `--task`, a leading task-type word is interpreted as the type.
+
+## Selection and configuration
+
+| Type | First candidate | Second candidate |
 | --- | --- | --- |
 | implement / bugfix / refactor / general | Cursor | Codex |
 | architecture / review / investigation | Codex | Cursor |
 
-明示指定した場合はそのエージェントだけを対象とし、無効・未インストール・枯渇なら理由を示して終了します。別エージェントへの無断変更はしません。自動選択では無効・実行ファイルなし・利用枠枯渇の候補を理由付きでスキップし、次候補へ進みます。本文を外部に送信して分類する処理はありません。
+An explicit agent selection targets only that agent; if it is disabled, not installed, or exhausted, the command exits with the reason. It never silently switches to another agent. Automatic selection skips disabled, missing, or quota-exhausted candidates with reasons and moves to the next one. The task body is never sent anywhere for classification.
 
-設定の優先順は `--config PATH` → `HERDR_PLUGIN_CONFIG_DIR/config.json` → `~/.config/herdr/plugins/config/local.agent-router/config.json`（`XDG_CONFIG_HOME` 優先）→ 同梱の [config.json](config.json) です。追加依存なしで読み込めるよう、設計案の YAML は JSON に変更しています。未対応の設定項目はエラーにします。
+Configuration precedence: `--config PATH` → `HERDR_PLUGIN_CONFIG_DIR/config.json` → `~/.config/herdr/plugins/config/local.agent-router/config.json` (`XDG_CONFIG_HOME` honored) → the bundled [config.json](config.json). JSON was chosen over the YAML of the original design so it loads with no extra dependencies. Unknown configuration keys are errors.
 
-メニューの `s`（または `python3 scripts/router.py settings`）で、エージェント有効化、ルーティングの既定順と種別ごとの優先順位、quota の有効化・`unknownPolicy`・コマンド・TTL を Herdr 内で編集できます。保存はユーザー設定ディレクトリの `config.json` へ行い、既存ファイルが読み込み時から変化・削除されていた場合は上書きせず、破損している場合は編集自体を拒否します。保存内容は厳密検証を通過してから、タイムスタンプ付きのバックアップ（同一秒は連番）を取り、一時ファイル経由で原子的に置き換えます。
+The menu's `s` (or `python3 scripts/router.py settings` in a source checkout) edits agent enablement, the default routing order and per-type priorities, and quota's enabled flag, `unknownPolicy`, command, and TTL, all inside Herdr. Saving writes `config.json` in the user config directory; if the existing file changed or was deleted since it was read, the save is refused, and a corrupt file refuses editing entirely. Content passes strict validation, then a timestamped backup (numbered within the same second) is taken and the file is atomically replaced via a temporary file.
 
 ```sh
 herdr plugin config-dir local.agent-router
-# 表示されたディレクトリへ config.json をコピーして編集（手動でも可）
+# copy config.json into the printed directory and edit it (manual editing works too)
 ```
 
-## 利用枠（quota）連携
+## Quota integration
 
-利用枠の取得は Provider 境界に分けてあり、既定は無効です。標準の取得元は外部コマンドで、Pink Pixel の [quota](https://github.com/pinkpixel-dev/quota) プロジェクトの `quota-cli`（Rust 製）に対応します。quota-cli は各 CLI が保存済みの資格情報を読み取り専用で利用し、ルーター自身は認証情報に触れません。加えて任意の内蔵 provider として、macOS の Keychain から Cursor CLI の既存認証を読む経路があります（`cursorKeychain`、既定は無効）。この経路ではルーターの子プロセスが既存の認証を読み取り、メモリ内でだけ使います。認証情報の収集・表示・保存・更新はしません。
+Quota fetching is isolated behind a provider boundary and is disabled by default. The standard source is an external command: `quota-cli` (written in Rust) from Pink Pixel's [quota](https://github.com/pinkpixel-dev/quota) project. quota-cli uses the credentials each CLI has already saved, read-only; the router itself never touches credentials. Additionally, an optional built-in provider reads Cursor CLI's existing authentication from the macOS Keychain (`cursorKeychain`, disabled by default). On this path, a child process of the router reads the existing credential and uses it in memory only. It never collects, displays, stores, or refreshes credentials.
 
 ```sh
-cargo install quota-cli   # prebuilt は Linux/Windows、macOS は cargo ビルド
+cargo install quota-cli --version 0.4.0 --locked   # prebuilt binaries are Linux/Windows; macOS builds via cargo
 ```
 
-config.json の `quota` セクション（`cursorKeychain` 以外は必須）:
+The `quota` section of config.json (all keys except `cursorKeychain` are required):
 
 ```json
 "quota": {
@@ -134,48 +161,59 @@ config.json の `quota` セクション（`cursorKeychain` 以外は必須）:
 }
 ```
 
-| 項目 | 意味 |
+| Key | Meaning |
 | --- | --- |
-| `enabled` | 利用枠連携の有効化。false なら判定せず従来の選択のみ |
-| `command` | 利用枠取得コマンド（argv で `usage --json` を実行、25 秒・出力量の上限あり） |
-| `ttlSeconds` | キャッシュ有効秒数。0% 窓の reset 経過時は TTL 内でも再取得 |
-| `unknownPolicy` | `allow`（既定）: 状態不明でも候補を残す。`deny`: 不明なら候補から除外 |
-| `cursorKeychain` | 任意、既定 false。true なら Cursor の利用枠を macOS Keychain の既存認証から取得（後述）。省略した既存設定はそのまま有効 |
+| `enabled` | Enables the quota integration. When false, selection is policy-only |
+| `command` | Quota command (run as `usage --json` via argv, capped at 25 seconds with an output-size limit) |
+| `ttlSeconds` | Cache TTL in seconds. When a 0% window's reset passes, a refresh happens even within the TTL |
+| `unknownPolicy` | `allow` (default): keep candidates whose state is unknown. `deny`: exclude them |
+| `cursorKeychain` | Optional, default false. When true, Cursor's quota is read from the existing credential in the macOS Keychain (see below). Existing configs that omit it keep working |
 
-状態は `available` / `exhausted` / `unknown` の 3 値です。報告された利用枠のいずれかの窓で残量が 0% なら枯渇として候補から除外します。なお 0% は quota-cli が整数に丸めた値で、0.5% 未満の残量を含み得るため、サービスの厳密な拒否状態とは限りません（境界の見逃しを避ける安全側の判定です）。コマンド不在・未認証・タイムアウト・不正出力・provider 未報告はすべて `unknown` で、推測で枯渇としません。サービス間で残量率の比較は行いません。
+States are `available` / `exhausted` / `unknown`. If any reported window has 0% left, the agent is treated as exhausted and excluded. Note that 0% is quota-cli's integer rounding and can include up to 0.5% remaining, so it is not necessarily the service's exact rejection state (a fail-safe choice to avoid boundary misses). Missing command, missing authentication, timeouts, malformed output, and unreported providers are all `unknown`; exhaustion is never guessed. Remaining percentages are not compared across services.
 
-キャッシュは `HERDR_PLUGIN_STATE_DIR` / `HERDR_PLUGIN_CONFIG_DIR`（未設定時は `~/.cache/herdr-agent-router`）の `quota-cache.json` に原子的に書き込まれ、取得元（コマンドと追加 provider）・取得時刻・正規化された利用枠情報・provider ごとの失敗理由を保存します（資格情報は保存しません）。取得元の設定が変わったキャッシュ、破損・未来日時のキャッシュは自動で再取得に切り替わり、取得失敗時は unknown です。メニューの `q` → `r`、または `route.sh quota --refresh` で手動更新できます。
+The cache is written atomically to `quota-cache.json` under `HERDR_PLUGIN_STATE_DIR` / `HERDR_PLUGIN_CONFIG_DIR` (or `~/.cache/herdr-agent-router` when unset). It records the sources (command and extra providers), fetch time, normalized quota data, and per-provider failure reasons — never credentials. A cache whose source configuration changed, a corrupt cache, or one dated in the future automatically triggers a re-fetch; fetch failures are unknown. Refresh manually via menu `q` → `r` or `route.sh quota --refresh`.
 
-### Cursor（macOS Keychain）
+### Cursor (macOS Keychain)
 
-macOS の `cursor-agent` は認証を Keychain に保存し、quota-cli が読む `~/.config/cursor/auth.json` を作りません。そのため quota-cli だけでは Cursor は `unknown` です。`cursorKeychain: true`（メニューの `s` → `9`）にすると、ルーターが次の手順で Cursor の利用枠を取得します。Codex は従来どおり quota-cli（`~/.codex/auth.json`）から取得します。
+Cursor's macOS `cursor-agent` stores its authentication in the Keychain and does not create the `~/.config/cursor/auth.json` that quota-cli reads, so quota-cli alone reports Cursor as `unknown`. Setting `cursorKeychain: true` (menu `s` → `9`) makes the router fetch Cursor's quota as follows. Codex is still fetched via quota-cli (`~/.codex/auth.json`).
 
-- 取得全体を専用の子プロセス（`scripts/quota.py cursor-worker`）で実行します。ルーター本体は開始から 25 秒で子プロセスを強制終了し、Cursor を unknown にします。子プロセスが返すのは正規化済みの利用枠か分類済みのエラーだけで、トークンは子プロセスの外（argv・出力・ルーター本体）に出ません。
-- 子プロセスは `/usr/bin/security find-generic-password -s cursor-access-token -a cursor-user -w` で、Cursor CLI が保存したこの 1 項目だけを読みます。Keychain 全体の列挙はしません。この読み取りは 10 秒・16KB が上限です。
-- トークンはメモリ内で 1 回の要求にだけ使い、表示・ログ・キャッシュ・ファイルへの保存はしません。更新（refresh/rotate）もしません。期限切れなら要求せず unknown にします。
-- 要求先は quota-cli と同じ `https://cursor.com/api/usage-summary` に固定です。HTTPS 以外・別 host・別ポートは拒否し、リダイレクトは追いません（認証 Cookie が別 host へ送られないようにするため）。HTTP の 10 秒は接続や各読み取りなどソケット操作ごとの上限で、要求全体の上限ではありません。名前解決の遅延や少しずつ届く本文も含めた全体の上限は、上記の 25 秒です。応答本文は 1MB が上限です。
-- 正規化は quota-cli と同じで、`individualUsage.plan.totalPercentUsed` を残量 % に変換した単一の `Plan` 窓、reset は `billingCycleEnd` です。
-- Keychain 項目なし・ロック・拒否、HTTP 401/403（再サインインが必要）、その他の HTTP 失敗、不正応答はすべて `unknown` です。診断には HTTP ステータスと分類だけを出し、応答本文やヘッダーは出しません。
-- 有効時、Cursor の判定は Keychain 経路だけで行い、quota-cli の Cursor 結果は使いません。
+- The whole fetch runs in a dedicated child process (`scripts/quota.py cursor-worker`). If the fetch does not finish within 25 seconds of starting, the router force-kills the child and reports Cursor as unknown; a fetch that completes in time is unaffected. The child returns only a normalized quota record or a classified error; the token never leaves the child (argv, output, and the router itself never see it).
+- The child reads exactly one item with `/usr/bin/security find-generic-password -s cursor-access-token -a cursor-user -w` — the one Cursor CLI saved. It does not enumerate the Keychain. This read is capped at 10 seconds / 16KB.
+- The token is used in memory for a single request, never displayed, logged, cached, or written to a file. It is never refreshed or rotated. If expired, no request is made and the state is unknown.
+- The request target is pinned to the same `https://cursor.com/api/usage-summary` quota-cli uses. Non-HTTPS, other hosts, and other ports are refused, and redirects are not followed (so the authentication cookie cannot leak to another host). The HTTP 10 seconds is a per-socket-operation cap (connect, each read), not a whole-request cap; the whole-request cap including slow DNS or trickling bodies is the 25 seconds above. The response body is capped at 1MB.
+- Normalization matches quota-cli: `individualUsage.plan.totalPercentUsed` is converted to a single `Plan` window's remaining percentage, and reset is `billingCycleEnd`.
+- A missing Keychain item, lock, or denial; HTTP 401/403 (re-sign-in required); other HTTP failures; and malformed responses are all `unknown`. Diagnostics show only the HTTP status and a classification, never response bodies or headers.
+- When enabled, Cursor is judged only via the Keychain path; quota-cli's Cursor result is not used.
 
-注意: Cursor の `Plan` 窓は請求サイクル内のプラン内枠です。実測では、プラン内枠を使い切って `totalPercentUsed` が 100 になった後も、別枠のボーナス利用分が計上されていました。このため `exhausted` は「プラン内枠を使い切った」ことを示し、Cursor が要求を拒否する状態とは限りません。プラン内枠を使い切った Cursor を候補に残したい場合は `cursorKeychain` を無効にしてください。
+Caveat: Cursor's `Plan` window is the in-plan allowance of the billing cycle. In practice, after the in-plan allowance is used up and `totalPercentUsed` reaches 100, a separate bonus allowance continues to be consumed. So `exhausted` means "the in-plan allowance is used up", not necessarily that Cursor rejects requests. If you want a Cursor that used up its in-plan allowance to remain a candidate, disable `cursorKeychain`.
 
-起動失敗時は作成済みペインを残し、ID を通知します。タイムアウトでも起動済みの可能性があるため、自動再試行や次候補の起動は行いません。例外として、新規シェル初期化中の `agent_pane_busy` は Herdr が起動前に返すエラーのため、同じ候補・同じペインで最大10秒待ちます。CLI の信頼確認・ログイン画面が出た場合はそのペインで対応してください。フォーカス移動のみ失敗した場合は起動成功としてペイン ID を返します。起動待ちの間に Ctrl+C で取り消すと、作成済みのペイン ID（ペイン分割中の取り消しで ID が不明な場合は元ペイン ID と作業ディレクトリ）を表示して終了コード 130 で終わります。タスクが既に動いている可能性があるため、再試行・エージェント切替・ペインの終了は行いません。
+When startup fails, the pane already created is left in place and its ID is reported. Even on timeout the agent may already be running, so there is no automatic retry and no fallback to the next candidate. The single exception is `agent_pane_busy` during new-shell initialization, which Herdr returns before anything starts; the same candidate and pane are retried for up to 10 seconds. If a CLI trust-confirmation or login screen appears, handle it in that pane. A failure only in focus movement is treated as a successful launch and the pane ID is returned. If you cancel with Ctrl+C while waiting for startup, the created pane ID is shown (or the source pane ID and working directory if the split itself was interrupted and the ID is unknown) and the command exits with code 130. Because the task may already be running, there is no retry, no agent switch, and no pane termination.
 
-## 検証
+## Development (source checkout)
+
+For development, register the checked-out directory directly:
+
+```sh
+herdr plugin link .
+herdr plugin action invoke local.agent-router.run
+```
+
+`herdr plugin unlink local.agent-router` removes the registration (user config and state are kept).
+
+Run the tests:
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-ポリシー、明示指定、候補除外、設定検証、作業ディレクトリ継承、プロンプト保持、起動失敗時の重複実行防止、利用枠の枯渇/不明/キャッシュ/タイムアウト経路を fixture で検証します。外部サービスや実契約には依存しません。
+The fixtures cover policy, explicit selection, candidate exclusion, config validation, working-directory inheritance, prompt preservation, duplicate-launch prevention on startup failure, and the quota exhaustion/unknown/cache/timeout paths. They do not depend on external services or real contracts.
 
-## 既知の制約
+## Known limitations
 
-- タスク本文をCLI引数に渡すため、起動コマンドやプロセス情報に本文が含まれる。
-- タスク本文は一行のみです。Herdr 0.7.5 が `agent start` 引数の制御文字を起動前に拒否するため、改行・タブを含む本文はルーター側でもペイン作成前にエラーになります（空白変換や `agent prompt` 経由の後入力はしません）。
-- quota-cli が未取得の provider（未認証等）は unknown であり、枯渇との区別は状態表示で確認できます。
-- Linux 実機検証は未実施です。
-- 起動後のペインはルーター本体では監視しません。承認待ちの可視化は任意の「承認待ちモニター」を開いている間だけ行います。
+- The task body is passed as a CLI argument, so it appears in the launch command and process information.
+- The task body is a single line. Because Herdr 0.7.5 rejects control characters in `agent start` arguments before launch, bodies with newlines or tabs fail in the router before any pane is created (no whitespace conversion, no later input via `agent prompt`).
+- Providers quota-cli cannot fetch (unauthenticated, etc.) are unknown; the distinction from exhausted is visible in the status display.
+- No on-hardware Linux verification has been done.
+- Launched panes are not monitored by the router itself. Approval-wait visibility exists only while the optional approval-wait monitor is open.
 
-参照: [Herdr プラグイン仕様](https://herdr.dev/tui/docs/plugins/)、[CLI リファレンス](https://herdr.dev/tui/docs/cli/)。実装では手元の Herdr 0.7.5 の help と bundled API schema を優先しています。
+References: [Herdr plugin specification](https://herdr.dev/tui/docs/plugins/), [CLI reference](https://herdr.dev/tui/docs/cli/). The implementation prefers the local Herdr 0.7.5 help and bundled API schema.
