@@ -1,6 +1,6 @@
 # Herdr Local Agent Router
 
-An independent Herdr plugin that picks Cursor CLI or Codex CLI by task type and launches it in interactive mode in a regular Herdr pane. Execution, approvals, follow-up input, and session management are left to Herdr and each CLI.
+An independent Herdr plugin that picks Cursor CLI, Codex CLI, Claude Code, or Devin CLI by task type and launches it in interactive mode in a regular Herdr pane. Execution, approvals, follow-up input, and session management are left to Herdr and each CLI.
 
 No external classification API, no worktree creation, no automatic handoff. An optional quota integration can automatically exclude exhausted agents. It is disabled by default; without it, selection follows only the per-task-type priorities.
 
@@ -9,7 +9,7 @@ No external classification API, no worktree creation, no automatic handoff. An o
 - macOS / Linux, Herdr 0.7.5 or later
 - Python 3.9 or later (standard library only)
 - Git (used to fetch the repository at install time)
-- An authenticated Cursor CLI or Codex CLI. The launch names expected by Herdr 0.7.5, `cursor-agent` / `codex`, are required (Cursor's `agent` alias alone is not enough).
+- At least one authenticated agent CLI. The canonical executables expected by Herdr 0.7.5 are `cursor-agent`, `codex`, `claude`, and `devin` (Cursor's `agent` alias alone is not enough).
 - The CLIs must be visible on the PATH of both the plugin and the Herdr server
 - (Optional) quota-cli, if you want the quota integration. See "Quota integration"
 
@@ -18,7 +18,7 @@ No external classification API, no worktree creation, no automatic handoff. An o
 Install from GitHub. `--ref` pins the version.
 
 ```sh
-herdr plugin install konnta0/herdr-agent-router --ref v0.1.0
+herdr plugin install konnta0/herdr-agent-router --ref v0.2.0
 ```
 
 If the repository is private, installation requires read access to the repository and Git HTTPS authentication for github.com (separate from GitHub CLI authentication, which does not configure Git's credential helper). If you are already authenticated with GitHub CLI, the following configures Git's credential helper:
@@ -46,7 +46,7 @@ For future versions, install again with a different `--ref`. Installation alone 
 
 | Key | Function |
 | --- | --- |
-| `t` | Start a task. Enter type, agent (auto / cursor / codex), and the task body, then launch |
+| `t` | Start a task. Enter type, agent (auto / cursor / codex / claude / devin), and the task body, then launch |
 | `w` | Open the approval-wait monitor in a right split and close the home menu |
 | `q` | Show quota status and selection candidates. `r` refreshes manually |
 | `s` | Edit and save settings |
@@ -55,7 +55,7 @@ For future versions, install again with a different `--ref`. Installation alone 
 
 The task body is a single line. Herdr 0.7.5 rejects control characters in `agent start` arguments, so a body containing control characters fails before any pane is created. The body is passed as each CLI's initial prompt argument, and the CLI starts in a regular pane on the right. The input overlay closes and you interact with the CLI directly afterwards. Ctrl+C cancels the input.
 
-An earlier design passed the initial prompt later via `agent prompt`; it was abandoned because Herdr 0.7.5 also considers Cursor's Workspace Trust screen ready for input. As a launch argument, the CLI itself can handle trust confirmation and authentication before processing the body. The router never sends approval keys.
+An earlier design passed the initial prompt later via `agent prompt`; it was abandoned because Herdr 0.7.5 also considers Cursor's Workspace Trust screen ready for input. As a launch argument, the CLI itself can handle trust confirmation and authentication before processing the body. The router never sends approval keys. All four CLIs treat `--` as end-of-options and accept the initial prompt as a positional operand in interactive mode (devin requires the separator; for claude it also prevents subcommand capture), so the same argv shape is used for every agent. Non-interactive print modes are never used.
 
 The keybinding can be installed from the menu's `k` (or `python3 scripts/router.py setup-keys` in a source checkout). It appends the following block to the existing `config.toml`; instead of rewriting the original file directly, it first validates a candidate file with `herdr config check` pointed at it via `HERDR_CONFIG_PATH`. If the TOML is invalid or the key conflicts, nothing is saved. Only on success does it back up the original, atomically replace it, and run `herdr server reload-config` (if only activation fails, it reports that the file was saved). Commented-out lines are not mistaken for existing bindings. If the original file changes during installation, the process aborts as a conflict.
 
@@ -103,7 +103,7 @@ Limitations:
 
 - Duplicate-notification suppression is per monitor process. Opening several watch panes means each one notifies.
 - Detection depends on Herdr's rules and screen rendering, so misses and false positives are possible. In particular, if the screen stays unchanged while the agent moves on to its next approval request, or a wait is shorter than the 2-second interval, it may not be detected or notified as a new wait.
-- The approval candidate is a narrow match against Devin's current UI. If the rendering changes, detection stops working. Cursor / Codex use only Herdr's structured state.
+- The approval candidate is a narrow match against Devin's current UI. If the rendering changes, detection stops working. Cursor / Codex / Claude use only Herdr's structured state.
 
 ## CLI usage
 
@@ -125,16 +125,18 @@ When `--task` is given explicitly, a leading task-type word in the body is not r
 
 ## Selection and configuration
 
-| Type | First candidate | Second candidate |
-| --- | --- | --- |
-| implement / bugfix / refactor / general | Cursor | Codex |
-| architecture / review / investigation | Codex | Cursor |
+| Type | Candidate order |
+| --- | --- |
+| implement / bugfix / refactor / general | Cursor → Codex → Claude → Devin |
+| architecture / review / investigation | Codex → Cursor → Claude → Devin |
+
+Routing orders are arbitrary ordered subsets of the four agents: the settings menu accepts space/comma separated orders for the default and per-task policies with strict validation, and older v1 configs that only mention cursor/codex keep their exact order (missing claude/devin agent entries are normalized in memory to the bundled default; the file is never rewritten at load time).
 
 An explicit agent selection targets only that agent; if it is disabled, not installed, or exhausted, the command exits with the reason. It never silently switches to another agent. Automatic selection skips disabled, missing, or quota-exhausted candidates with reasons and moves to the next one. The task body is never sent anywhere for classification.
 
 Configuration precedence: `--config PATH` → `HERDR_PLUGIN_CONFIG_DIR/config.json` → `~/.config/herdr/plugins/config/local.agent-router/config.json` (`XDG_CONFIG_HOME` honored) → the bundled [config.json](config.json). JSON was chosen over the YAML of the original design so it loads with no extra dependencies. Unknown configuration keys are errors.
 
-The menu's `s` (or `python3 scripts/router.py settings` in a source checkout) edits agent enablement, the default routing order and per-type priorities, and quota's enabled flag, `unknownPolicy`, command, and TTL, all inside Herdr. Saving writes `config.json` in the user config directory; if the existing file changed or was deleted since it was read, the save is refused, and a corrupt file refuses editing entirely. Content passes strict validation, then a timestamped backup (numbered within the same second) is taken and the file is atomically replaced via a temporary file.
+The menu's `s` (or `python3 scripts/router.py settings` in a source checkout) edits agent enablement (`1`/`2` cursor/codex, `10`/`11` claude/devin), the default routing order (`7`) and per-type priorities (`8`) as arbitrary ordered subsets, and quota's enabled flag, `unknownPolicy`, command, and TTL (`3`-`6`, `9`), all inside Herdr. Saving writes `config.json` in the user config directory; if the existing file changed or was deleted since it was read, the save is refused, and a corrupt file refuses editing entirely. Content passes strict validation, then a timestamped backup (numbered within the same second) is taken and the file is atomically replaced via a temporary file.
 
 ```sh
 herdr plugin config-dir local.agent-router
@@ -143,7 +145,7 @@ herdr plugin config-dir local.agent-router
 
 ## Quota integration
 
-Quota fetching is isolated behind a provider boundary and is disabled by default. The standard source is an external command: `quota-cli` (written in Rust) from Pink Pixel's [quota](https://github.com/pinkpixel-dev/quota) project. quota-cli uses the credentials each CLI has already saved, read-only; the router itself never touches credentials. Additionally, an optional built-in provider reads Cursor CLI's existing authentication from the macOS Keychain (`cursorKeychain`, disabled by default). On this path, a child process of the router reads the existing credential and uses it in memory only. It never collects, displays, stores, or refreshes credentials.
+Quota fetching is isolated behind a provider boundary and is disabled by default. The standard source is an external command: `quota-cli` (written in Rust) from Pink Pixel's [quota](https://github.com/pinkpixel-dev/quota) project. quota-cli uses the credentials each CLI has already saved, read-only; the router itself never touches credentials. Its `claude` provider reads the locally stored Claude Code token the same way, so Claude quota works through the same external command with no additional authentication code in the router. quota-cli 0.4.0 does not support Devin quota, so Devin is always `unknown` with an explicit unsupported reason; `unknownPolicy` applies to it consistently. Additionally, an optional built-in provider reads Cursor CLI's existing authentication from the macOS Keychain (`cursorKeychain`, disabled by default). On this path, a child process of the router reads the existing credential and uses it in memory only. It never collects, displays, stores, or refreshes credentials.
 
 ```sh
 cargo install quota-cli --version 0.4.0 --locked   # prebuilt binaries are Linux/Windows; macOS builds via cargo

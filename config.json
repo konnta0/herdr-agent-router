@@ -1,18 +1,63 @@
 {
   "version": 1,
   "agents": {
-    "cursor": {"enabled": true},
-    "codex": {"enabled": true}
+    "cursor": {
+      "enabled": true
+    },
+    "codex": {
+      "enabled": true
+    },
+    "claude": {
+      "enabled": true
+    },
+    "devin": {
+      "enabled": true
+    }
   },
   "routing": {
-    "default": ["cursor", "codex"],
+    "default": [
+      "cursor",
+      "codex",
+      "claude",
+      "devin"
+    ],
     "policies": {
-      "implement": ["cursor", "codex"],
-      "bugfix": ["cursor", "codex"],
-      "refactor": ["cursor", "codex"],
-      "architecture": ["codex", "cursor"],
-      "review": ["codex", "cursor"],
-      "investigation": ["codex", "cursor"]
+      "implement": [
+        "cursor",
+        "codex",
+        "claude",
+        "devin"
+      ],
+      "bugfix": [
+        "cursor",
+        "codex",
+        "claude",
+        "devin"
+      ],
+      "refactor": [
+        "cursor",
+        "codex",
+        "claude",
+        "devin"
+      ],
+      "architecture": [
+        "codex",
+        "cursor",
+        "claude",
+        "devin"
+      ],
+      "review": [
+        "codex",
+        "cursor",
+        "claude",
+        "devin"
+      ],
+      "investigation": [
+        "codex",
+        "cursor",
+        "claude",
+        "devin"
+      ]
     }
   },
   "quota": {

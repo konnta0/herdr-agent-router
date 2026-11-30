@@ -417,9 +417,10 @@ class QuotaRoutingTests(unittest.TestCase):
         self.config = enable_quota(router.load_config(ROOT / "config.json"))
         self.now = 1763500000
 
-    def _reports(self, cursor, codex):
+    def _reports(self, cursor=None, codex=None, claude=None, devin=None):
         states = {}
-        for name, record in (("cursor", cursor), ("codex", codex)):
+        for name, record in (("cursor", cursor), ("codex", codex),
+                             ("claude", claude), ("devin", devin)):
             if record is None:
                 states[name] = {"status": quota.STATUS_UNKNOWN, "reason": "provider not reported",
                                 "summary": "", "windows": [], "accountLabel": None,
@@ -447,11 +448,28 @@ class QuotaRoutingTests(unittest.TestCase):
         self.assertEqual(agent, "cursor")
         self.assertIn("5h 0%", skipped[0])
 
-    def test_both_exhausted_fails_with_reasons(self):
+    def test_all_exhausted_fails_with_reasons(self):
         reports = self._reports(usage_record(("Plan", 0, None)),
+                                usage_record(("5h", 0, None)),
+                                usage_record(("5h", 0, None)),
                                 usage_record(("5h", 0, None)))
         with patch.object(router.shutil, "which", return_value="/bin/agent"):
             with self.assertRaisesRegex(router.RouterError, "quota exhausted"):
+                router.choose(self.config, "implement", quota_reports=reports)
+
+    def test_front_exhausted_falls_through_to_claude_then_devin(self):
+        # cursor/codex exhausted, claude unknown (allow keeps it), devin unsupported.
+        reports = self._reports(usage_record(("Plan", 0, None)),
+                                usage_record(("5h", 0, None)))
+        with patch.object(router.shutil, "which", return_value="/bin/agent"):
+            agent, skipped = router.choose(self.config, "implement", quota_reports=reports)
+        self.assertEqual(agent, "claude")
+        self.assertEqual(len(skipped), 2)
+        # With deny, unknown claude is skipped too; devin is unknown as well,
+        # so nothing remains.
+        self.config["quota"]["unknownPolicy"] = "deny"
+        with patch.object(router.shutil, "which", return_value="/bin/agent"):
+            with self.assertRaisesRegex(router.RouterError, "No available agent"):
                 router.choose(self.config, "implement", quota_reports=reports)
 
     def test_unknown_allow_keeps_candidate_unknown_deny_skips(self):
@@ -1080,7 +1098,7 @@ class HomeMenuTests(unittest.TestCase):
     def test_invalid_inputs_return_to_menu_without_launch(self):
         result, run, out = self._run([
             "t", "bogus",
-            "t", "general", "claude",
+            "t", "general", "gemini",
             "t", "general", "auto", "two\tparts",
             "t", "general", "auto", "   ",
             "zzz", "x"])
@@ -1610,10 +1628,17 @@ class MenuRenderTests(unittest.TestCase):
                               "accountLabel": None, "fetchedAt": 1763500000, "source": "quota-cli"},
                    "codex": {"status": "unknown", "reason": "provider not reported",
                              "summary": "", "windows": [], "accountLabel": None,
-                             "fetchedAt": None, "source": "quota-cli"}}
+                             "fetchedAt": None, "source": "quota-cli"},
+                   "claude": {"status": "available", "reason": None,
+                              "summary": "5h 90% left", "windows": [],
+                              "accountLabel": None, "fetchedAt": 1763500000, "source": "quota-cli"},
+                   "devin": {"status": "unknown", "reason": quota.UNSUPPORTED_AGENTS["devin"],
+                             "summary": "", "windows": [], "accountLabel": None,
+                             "fetchedAt": None, "source": "unsupported"}}
         text = router.render_quota_status(config, reports)
         self.assertIn("Plan 80% left", text)
         self.assertIn("provider not reported", text)
+        self.assertIn("no usage provider exists for devin", text)
         self.assertIn("enabled", text)
 
     def test_candidates_render_shows_skip_reasons(self):
@@ -1622,11 +1647,197 @@ class MenuRenderTests(unittest.TestCase):
                      "windows": [], "accountLabel": None, "fetchedAt": 1, "source": "quota-cli"}
         ok = {"status": "available", "reason": None, "summary": "", "windows": [],
               "accountLabel": None, "fetchedAt": 1, "source": "quota-cli"}
-        reports = {"cursor": exhausted, "codex": ok}
+        reports = {"cursor": exhausted, "codex": ok, "claude": ok, "devin": ok}
         with patch.object(router.shutil, "which", return_value="/bin/agent"):
             text = router.render_candidates(config, reports)
         self.assertIn("{:13} → codex".format("implement"), text)
         self.assertIn("quota exhausted", text)
+
+
+
+
+class FourAgentConfigTests(unittest.TestCase):
+    def _write(self, config):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "config.json"
+        path.write_text(json.dumps(config))
+        return path
+
+    def _v1_two_agent_config(self):
+        return {
+            "version": 1,
+            "agents": {"cursor": {"enabled": True}, "codex": {"enabled": False}},
+            "routing": {"default": ["codex", "cursor"],
+                        "policies": {"review": ["codex"]}},
+            "quota": {"enabled": True, "command": "quota-cli",
+                      "ttlSeconds": 300, "unknownPolicy": "deny"},
+        }
+
+    def test_v1_two_agent_config_normalizes_new_agents_without_rewriting(self):
+        path = self._write(self._v1_two_agent_config())
+        before = path.read_bytes()
+        config = router.load_config(path)
+        # Missing claude/devin normalized to the bundled default in memory.
+        self.assertTrue(config["agents"]["claude"]["enabled"])
+        self.assertTrue(config["agents"]["devin"]["enabled"])
+        # Existing explicit values and routing order are preserved as-is.
+        self.assertFalse(config["agents"]["codex"]["enabled"])
+        self.assertEqual(config["routing"]["default"], ["codex", "cursor"])
+        self.assertEqual(config["routing"]["policies"], {"review": ["codex"]})
+        self.assertEqual(config["quota"]["unknownPolicy"], "deny")
+        # No file rewrite happens at load time.
+        self.assertEqual(path.read_bytes(), before)
+        with patch.object(router.shutil, "which", return_value="/bin/agent"):
+            # review's preserved order is ["codex"] and codex is disabled: nothing is available.
+            with self.assertRaises(router.RouterError):
+                router.choose(config, "review")
+            # default ["codex", "cursor"] skips disabled codex and picks cursor.
+            agent, skipped = router.choose(config, "general")
+            self.assertEqual(agent, "cursor")
+            self.assertIn("disabled", skipped[0])
+
+    def test_agents_requires_cursor_codex_and_known_names(self):
+        for mutate in (
+            lambda c: c.update(agents={}),
+            lambda c: c["agents"].pop("cursor"),
+            lambda c: c["agents"].update(gemini={"enabled": True}),
+            lambda c: c["agents"].update(claude={"enabled": "yes"}),
+        ):
+            config = self._v1_two_agent_config()
+            mutate(config)
+            path = self._write(config)
+            with self.assertRaises(router.RouterError):
+                router.load_config(path)
+
+    def test_bundled_policies_keep_cursor_codex_order_with_claude_devin_fallback(self):
+        config = router.load_config(ROOT / "config.json")
+        self.assertEqual(config["routing"]["default"], ["cursor", "codex", "claude", "devin"])
+        self.assertEqual(config["routing"]["policies"]["review"], ["codex", "cursor", "claude", "devin"])
+        with patch.object(router.shutil, "which", return_value="/bin/agent"):
+            self.assertEqual(router.choose(config, "implement")[0], "cursor")
+            self.assertEqual(router.choose(config, "review")[0], "codex")
+            self.assertEqual(router.choose(config, "implement", "claude")[0], "claude")
+            self.assertEqual(router.choose(config, "implement", "devin")[0], "devin")
+        # Missing executables fall through in order with reasons.
+        present = {"cursor-agent": None, "codex": None, "claude": "/bin/claude", "devin": "/bin/devin"}
+        with patch.object(router.shutil, "which", side_effect=lambda name: present.get(name)):
+            agent, skipped = router.choose(config, "implement")
+        self.assertEqual(agent, "claude")
+        self.assertEqual(len(skipped), 2)
+        self.assertIn("executable missing", skipped[0])
+        # A disabled claude falls through to devin.
+        config["agents"]["claude"]["enabled"] = False
+        with patch.object(router.shutil, "which", side_effect=lambda name: present.get(name)):
+            agent, skipped = router.choose(config, "implement")
+        self.assertEqual(agent, "devin")
+        self.assertTrue(any("disabled" in reason for reason in skipped))
+
+
+class FourAgentLaunchTests(unittest.TestCase):
+    def test_launch_uses_kind_and_separator_prompt_argv_per_agent(self):
+        for agent in ("cursor", "codex", "claude", "devin"):
+            with patch.object(router, "herdr", side_effect=[
+                {"pane": {"pane_id": "w1:p2"}}, {}, {}
+            ]) as host:
+                router.launch(agent, "task body", {"pane_id": "w1:p1"}, "/tmp")
+            start = host.call_args_list[1].args
+            self.assertEqual(start[:2], ("agent", "start"))
+            self.assertTrue(start[2].startswith("router-"))
+            self.assertEqual(start[3:6], ("--kind", agent, "--pane"))
+            self.assertEqual(start[-3:], ("--", "--", "task body"))
+
+
+class OrderInputTests(unittest.TestCase):
+    def test_parse_order_input_strict(self):
+        self.assertEqual(router._parse_order_input("claude cursor codex"), ["claude", "cursor", "codex"])
+        self.assertEqual(router._parse_order_input("claude,cursor"), ["claude", "cursor"])
+        self.assertEqual(router._parse_order_input(" devin "), ["devin"])  # partial lists allowed
+        for bad in ("", "gemini", "claude claude", "claude gemini", ",", "CURSOR"):
+            with self.assertRaises(router.RouterError):
+                router._parse_order_input(bad)
+
+    def test_settings_edit_arbitrary_orders_and_save(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "config.json"
+        answers = iter([
+            "7", "claude cursor",      # default order: claude first
+            "8", "review", "devin codex", "",  # per-task partial order, then back
+            "8", "implement", "-", "",  # remove implement override (inherits default)
+            "10",                       # toggle claude enabled off
+            "s",
+        ])
+        with patch("builtins.input", lambda *a, **k: next(answers)), \
+                patch("sys.stdout", new_callable=io.StringIO):
+            router.settings_menu(type("A", (), {"config": str(path)})())
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["routing"]["default"], ["claude", "cursor"])
+        self.assertEqual(saved["routing"]["policies"]["review"], ["devin", "codex"])
+        self.assertNotIn("implement", saved["routing"]["policies"])
+        self.assertFalse(saved["agents"]["claude"]["enabled"])
+        self.assertTrue(saved["agents"]["devin"]["enabled"])  # untouched
+
+    def test_settings_rejects_invalid_orders_without_changing_state(self):
+        config = router.load_config(ROOT / "config.json")
+        original = json.loads(json.dumps(config["routing"]))
+        answers = iter(["bogus gemini", "claude claude"])
+        with patch("builtins.input", lambda *a, **k: next(answers)):
+            for _ in range(2):
+                with self.assertRaises(router.RouterError):
+                    router._apply_setting(config, "7")
+        self.assertEqual(config["routing"], original)
+
+    def test_default_order_eof_cancels_without_changing_config(self):
+        # A4-R1: Ctrl+D during the order prompt is a cancel, not a traceback.
+        config = router.load_config(ROOT / "config.json")
+        original = json.loads(json.dumps(config["routing"]))
+
+        def eof(*a, **k):
+            raise EOFError
+        with patch("builtins.input", eof):
+            router._apply_setting(config, "7")  # must not raise
+        self.assertEqual(config["routing"], original)
+
+
+class FourAgentQuotaTests(unittest.TestCase):
+    def test_claude_is_mapped_and_devin_is_explicitly_unsupported(self):
+        providers = {"claude": usage_record(("5h", 90, None))}
+        reports = quota._reports_for_agents(providers, 100, quota.agent_sources(quota_config()), {})
+        self.assertEqual(reports["claude"]["status"], quota.STATUS_AVAILABLE)
+        self.assertEqual(reports["devin"]["status"], quota.STATUS_UNKNOWN)
+        self.assertIn("no usage provider", reports["devin"]["reason"])
+        self.assertEqual(reports["devin"]["source"], "unsupported")
+        # cursor/codex unknown but not crashed; devin unknown even when all fail.
+        reports = quota._reports_for_agents({}, None, quota.agent_sources(quota_config()), {})
+        self.assertEqual(reports["devin"]["status"], quota.STATUS_UNKNOWN)
+        self.assertEqual(reports["claude"]["status"], quota.STATUS_UNKNOWN)
+
+    def test_unsupported_devin_unknown_gated_by_policy(self):
+        reports = quota._reports_for_agents({}, None, quota.agent_sources(quota_config()), {})
+        self.assertEqual(quota.gate(reports["devin"], "allow"), "allow")
+        self.assertIn("quota unknown", quota.gate(reports["devin"], "deny"))
+
+
+class MonitorFourAgentTests(unittest.TestCase):
+    def test_claude_uses_structured_state_only(self):
+        self.assertIn("claude", monitor.SUPPORTED_AGENTS)
+        self.assertEqual(monitor.categorize("claude", "blocked"), monitor.WAITING)
+        self.assertIsNone(monitor.categorize("claude", "idle"))
+        self.assertEqual(monitor.categorize("claude", "unknown"), monitor.UNDETECTABLE)
+
+    def test_claude_idle_never_triggers_a_screen_read(self):
+        state, reads = monitor.WatchState(), []
+
+        def read(pane_id):
+            reads.append(pane_id)
+            return True
+        agents = {"w1:p1": {"agent": "claude", "status": "idle", "seq": 1}}
+        with patch.object(monitor, "list_agents", return_value=agents):
+            panes, error = monitor.observe("w1", state, 100, read=read)
+        self.assertIsNone(error)
+        self.assertEqual(reads, [])  # only devin gets detection reads
+        self.assertIsNone(panes["w1:p1"]["category"])
 
 
 if __name__ == "__main__":

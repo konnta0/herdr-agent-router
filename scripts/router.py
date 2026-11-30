@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import quota
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ID = "local.agent-router"
 # Match Herdr 0.7.5's canonical executable names, not CLI marketing aliases.
-AGENTS = {"cursor": "cursor-agent", "codex": "codex"}
+AGENTS = {"cursor": "cursor-agent", "codex": "codex", "claude": "claude", "devin": "devin"}
 TASKS = ("implement", "bugfix", "refactor", "architecture", "review", "investigation", "general")
 
 
@@ -35,12 +36,18 @@ def validate_config(config):
         raise ValueError("version must be 1")
     if set(config) - {"version", "agents", "routing", "quota"} or not {"version", "agents", "routing"} <= set(config):
         raise ValueError("expected version, agents and routing, with optional quota")
-    if not isinstance(config["agents"], dict) or set(config["agents"]) != set(AGENTS):
-        raise ValueError("agents must contain cursor and codex")
+    if (not isinstance(config["agents"], dict) or set(config["agents"]) - set(AGENTS)
+            or not {"cursor", "codex"} <= set(config["agents"])):
+        raise ValueError("agents must contain cursor and codex, and only known agent names: "
+                         + ", ".join(sorted(AGENTS)))
+    # Agents missing from an older config (claude/devin in a v1 two-agent
+    # file) are normalized in memory to the bundled default; explicit enabled
+    # values and routing orders are never rewritten, and the file is untouched.
     for agent in AGENTS:
-        settings = config["agents"][agent]
+        settings = config["agents"].get(agent, {"enabled": True})
         if not isinstance(settings, dict) or set(settings) != {"enabled"} or type(settings["enabled"]) is not bool:
             raise ValueError("agents.*.enabled must be a boolean")
+        config["agents"][agent] = settings
     routing = config["routing"]
     if not isinstance(routing, dict) or set(routing) != {"default", "policies"}:
         raise ValueError("routing must contain default and policies")
@@ -49,7 +56,7 @@ def validate_config(config):
         raise ValueError("unknown task policy")
     for order in [routing["default"], *policies.values()]:
         if not isinstance(order, list) or not order or any(not isinstance(a, str) or a not in AGENTS for a in order) or len(set(order)) != len(order):
-            raise ValueError("each policy must be a nonempty list of unique cursor/codex names")
+            raise ValueError("each policy must be a nonempty list of unique agent names")
     quota_section = config.get("quota")
     required = {"enabled", "command", "ttlSeconds", "unknownPolicy"}
     if quota_section is None:
@@ -260,9 +267,12 @@ def _start_in_pane(agent, prompt, name, pane_id, cwd):
                 if exc.code != "agent_pane_busy" or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.25)
-        # Both CLIs accept an initial positional prompt. Passing it at launch
-        # lets each CLI handle login/trust before using the task; injecting text
-        # after Herdr detection can accidentally answer a trust dialog.
+        # All four CLIs treat `--` as end-of-options and take the initial
+        # prompt as a positional operand in interactive mode (devin requires
+        # the separator; for claude it also prevents subcommand capture).
+        # Passing it at launch lets each CLI handle login/trust before using
+        # the task; injecting text after Herdr detection can accidentally
+        # answer a trust dialog.
     except RouterError as exc:
         # A timeout may leave a live agent or a submitted prompt. Preserve the
         # terminal and never blindly start a second agent or resubmit the task.
@@ -369,8 +379,9 @@ def settings_menu(args):
     print("Editing {} (changes are validated, backed up, then saved)".format(path))
     while True:
         order = config["routing"]["default"]
-        print("\nAgents: [1] cursor.enabled={}  [2] codex.enabled={}".format(
-            config["agents"]["cursor"]["enabled"], config["agents"]["codex"]["enabled"]))
+        print("\nAgents: [1] cursor.enabled={}  [2] codex.enabled={}  [10] claude.enabled={}  [11] devin.enabled={}".format(
+            config["agents"]["cursor"]["enabled"], config["agents"]["codex"]["enabled"],
+            config["agents"]["claude"]["enabled"], config["agents"]["devin"]["enabled"]))
         q = config["quota"]
         print("Quota:  [3] enabled={}  [4] unknownPolicy={}  [5] command={}  [6] ttlSeconds={}".format(
             q["enabled"], q["unknownPolicy"], q["command"], q["ttlSeconds"]))
@@ -394,11 +405,30 @@ def settings_menu(args):
             print(exc)
 
 
+def _parse_order_input(text):
+    """Strictly parse a whitespace/comma separated order into unique agent
+    names. Partial lists are allowed; unknown or repeated names are errors."""
+    tokens = [token for token in re.split(r"[\s,]+", text.strip()) if token]
+    if not tokens:
+        raise RouterError("order must not be empty")
+    unknown = [token for token in tokens if token not in AGENTS]
+    if unknown:
+        raise RouterError("unknown agent(s): {} (choose from {})".format(
+            ", ".join(sorted(set(unknown))), ", ".join(sorted(AGENTS))))
+    if len(set(tokens)) != len(tokens):
+        raise RouterError("order must not repeat agents")
+    return tokens
+
+
 def _apply_setting(config, command):
     if command == "1":
         config["agents"]["cursor"]["enabled"] = not config["agents"]["cursor"]["enabled"]
     elif command == "2":
         config["agents"]["codex"]["enabled"] = not config["agents"]["codex"]["enabled"]
+    elif command == "10":
+        config["agents"]["claude"]["enabled"] = not config["agents"]["claude"]["enabled"]
+    elif command == "11":
+        config["agents"]["devin"]["enabled"] = not config["agents"]["devin"]["enabled"]
     elif command == "3":
         config["quota"]["enabled"] = not config["quota"]["enabled"]
     elif command == "4":
@@ -419,8 +449,14 @@ def _apply_setting(config, command):
                 raise RouterError("ttlSeconds must be a positive integer")
             config["quota"]["ttlSeconds"] = ttl
     elif command == "7":
-        order = config["routing"]["default"]
-        config["routing"]["default"] = list(reversed(order))
+        current = config["routing"]["default"]
+        try:
+            value = input("default order [{}] (space/comma separated, subset allowed; Enter=keep): ".format(
+                " ".join(current))).strip()
+        except EOFError:
+            return  # Ctrl+D cancels the edit, like the policy menu.
+        if value:
+            config["routing"]["default"] = _parse_order_input(value)
     elif command == "8":
         _policy_menu(config)
     elif command == "9":
@@ -434,9 +470,10 @@ def _policy_menu(config):
         print("\nTask policies (task > first choice > fallback):")
         for task in TASKS:
             order = config["routing"]["policies"].get(task, config["routing"]["default"])
-            print("  {}: {}".format(task, " > ".join(order)))
+            inherited = "" if task in config["routing"]["policies"] else " (default)"
+            print("  {}: {}{}".format(task, " > ".join(order), inherited))
         try:
-            task = input("Task to flip order (Enter=back): ").strip()
+            task = input("Task to edit (Enter=back): ").strip()
         except EOFError:
             return
         if not task:
@@ -444,8 +481,21 @@ def _policy_menu(config):
         if task not in TASKS:
             print("Unknown task: " + task)
             continue
-        order = config["routing"]["policies"].get(task, config["routing"]["default"])
-        config["routing"]["policies"][task] = list(reversed(order))
+        current = config["routing"]["policies"].get(task, config["routing"]["default"])
+        try:
+            value = input("{} order [{}] (space/comma separated, subset allowed; "
+                          "'-' = inherit default, Enter = keep): ".format(task, " ".join(current))).strip()
+        except EOFError:
+            continue
+        if not value:
+            continue
+        if value == "-":
+            config["routing"]["policies"].pop(task, None)
+            continue
+        try:
+            config["routing"]["policies"][task] = _parse_order_input(value)
+        except RouterError as exc:
+            print(exc)
 
 
 KEYBINDING_KEY = "prefix+alt+a"
@@ -588,7 +638,7 @@ def interactive(args):
                 task = input("Task type [general]: ").strip() or "general"
                 if task not in TASKS:
                     raise RouterError("Unknown task type: " + task)
-                agent = input("Agent [auto / cursor / codex]: ").strip() or "auto"
+                agent = input("Agent [auto / cursor / codex / claude / devin]: ").strip() or "auto"
                 if agent not in ("auto", *AGENTS):
                     raise RouterError("Unknown agent: " + agent)
                 prompt = input("Task: ")

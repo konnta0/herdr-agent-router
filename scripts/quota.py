@@ -37,7 +37,10 @@ MAX_STDERR_BYTES = 64 * 1024
 CLOCK_SKEW_SECONDS = 60
 MIN_RESET_AT = 1
 MAX_RESET_AT = 4102444800  # 2100-01-01; anything beyond is corrupt data, not a date.
-PROVIDER_BY_AGENT = {"cursor": "cursor", "codex": "codex"}
+PROVIDER_BY_AGENT = {"cursor": "cursor", "codex": "codex", "claude": "claude"}
+# Agents with no usage provider anywhere: always unknown, never guessed.
+UNSUPPORTED_AGENTS = {"devin": "no usage provider exists for devin"}
+UNSUPPORTED_SOURCE = "unsupported"
 
 # Cursor via the macOS Keychain item the Cursor CLI already maintains. Only this
 # exact service/account is read; the token never leaves process memory.
@@ -504,8 +507,11 @@ def extra_sources(quota_config):
 
 def agent_sources(quota_config):
     command = quota_config["command"]
-    return {"cursor": KEYCHAIN_SOURCE if quota_config.get("cursorKeychain") else command,
-            "codex": command}
+    sources = {agent: command for agent in PROVIDER_BY_AGENT}
+    sources["cursor"] = KEYCHAIN_SOURCE if quota_config.get("cursorKeychain") else command
+    for agent in UNSUPPORTED_AGENTS:
+        sources[agent] = UNSUPPORTED_SOURCE
+    return sources
 
 
 def _validate_cached_reports(reports):
@@ -592,6 +598,11 @@ def _reports_for_agents(providers, fetched_at, sources, errors):
         else:
             reason = errors.get(provider) or "provider not reported (signed out or unsupported)"
             reports[agent] = _report(STATUS_UNKNOWN, reason, fetched_at=fetched_at, source=source)
+    for agent, reason in UNSUPPORTED_AGENTS.items():
+        # Unsupported is a fixed fact, not a fetch failure: it stays unknown
+        # even when every provider fetch fails.
+        reports[agent] = _report(STATUS_UNKNOWN, reason,
+                                 fetched_at=fetched_at, source=sources[agent])
     return reports
 
 

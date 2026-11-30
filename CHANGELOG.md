@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0
+
+### Features
+
+- Routing now covers four agents: Cursor, Codex, Claude, and Devin. New bundled policies keep the existing Cursor/Codex order and append Claude and Devin as later fallbacks. `--agent`, the home menu, and the candidates display accept all four.
+- Routing orders are arbitrary ordered subsets of the four agents, editable in settings with strict validation. Older v1 configs that only mention cursor/codex load unchanged: missing claude/devin agent entries are normalized in memory, existing routing order and quota settings are preserved, and the file is never rewritten at load time.
+- Claude quota is fetched through quota-cli's `claude` provider (same external command, no new authentication code). quota-cli 0.4.0 does not support Devin quota, so Devin is always `unknown` with an explicit unsupported reason; `unknownPolicy` applies consistently.
+- The approval-wait monitor covers Claude through Herdr's structured state (no new screen-matching fallback).
+
 ## v0.1.0
 
 Initial release.

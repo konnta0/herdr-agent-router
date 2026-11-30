@@ -1,13 +1,13 @@
 id = "local.agent-router"
 name = "Local Agent Router"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.7.5"
-description = "Route tasks to interactive Cursor or Codex using local rules"
+description = "Route tasks to interactive Cursor, Codex, Claude, or Devin using local rules"
 platforms = ["macos", "linux"]
 
 [[actions]]
 id = "run"
-title = "Route a task to Cursor / Codex"
+title = "Route a task to Cursor / Codex / Claude / Devin"
 contexts = ["workspace", "pane"]
 command = ["python3", "scripts/router.py", "open"]
 

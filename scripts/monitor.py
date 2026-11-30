@@ -22,7 +22,7 @@ import time
 
 import quota
 
-SUPPORTED_AGENTS = ("cursor", "codex", "devin")
+SUPPORTED_AGENTS = ("cursor", "codex", "devin", "claude")
 STATUSES = ("idle", "working", "blocked", "done", "unknown")
 
 WAITING = "入力待ち(Herdr)"
