@@ -202,13 +202,15 @@ herdr plugin action invoke local.agent-router.run
 
 `herdr plugin unlink local.agent-router` removes the registration (user config and state are kept).
 
-Run the tests:
+Run the tests (the same command CI uses; no dependencies beyond the standard library):
 
 ```sh
-python3 -m unittest discover -s tests -v
+python3 -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
 The fixtures cover policy, explicit selection, candidate exclusion, config validation, working-directory inheritance, prompt preservation, duplicate-launch prevention on startup failure, and the quota exhaustion/unknown/cache/timeout paths. They do not depend on external services or real contracts.
+
+GitHub Actions (`.github/workflows/tests.yml`) runs this suite on pushes to `main`, pull requests, and manual dispatch, across ubuntu-latest with Python 3.9 (minimum supported) and 3.13, and macos-latest with Python 3.13. No secrets, services, or agent CLIs are involved.
 
 ## Known limitations
 
