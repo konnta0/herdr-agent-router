@@ -20,7 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Python 3.9 builds exist only for Ubuntu 22.04/24.04 (not 26.04,
+          # the current ubuntu-latest) per the actions/python-versions
+          # versions-manifest.json, so this job is pinned to ubuntu-24.04.
+          - os: ubuntu-24.04
             python-version: "3.9"
           - os: ubuntu-latest
             python-version: "3.13"
