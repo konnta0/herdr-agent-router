@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- Added a short demo to the README: a screen-recorded GIF (with a static PNG fallback) of task entry in a real Herdr session, ending before the prompt is submitted.
+
 ### Development
 
 - Added a GitHub Actions test workflow (`.github/workflows/tests.yml`): push to `main`, pull requests, and manual dispatch run the unittest suite with Python 3.9 on ubuntu-24.04 (pinned because Python 3.9 builds are not published for the Ubuntu 26.04 image behind ubuntu-latest) and Python 3.13 on ubuntu-latest and macos-latest. Actions are pinned to commit SHAs, and the job needs no secrets, services, or agent CLIs.

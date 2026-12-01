@@ -4,6 +4,12 @@ An independent Herdr plugin that picks Cursor CLI, Codex CLI, Claude Code, or De
 
 No external classification API, no worktree creation, no automatic handoff. An optional quota integration can automatically exclude exhausted agents. It is disabled by default; without it, selection follows only the per-task-type priorities.
 
+## Demo
+
+![Task entry in a fresh Herdr session: choose a task type, an agent, and enter a prompt.](assets/demo/router-demo.gif)
+
+Task entry in a fresh Herdr session: choosing a task type and an agent, then typing a prompt. The clip ends before the prompt is submitted — no agent launch or response is shown. ([static image](assets/demo/task-entry.png))
+
 ## Requirements
 
 - macOS / Linux, Herdr 0.7.5 or later
